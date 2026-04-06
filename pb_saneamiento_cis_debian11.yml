@@ -1,0 +1,1710 @@
+---
+###############################################################################
+#  TIC - EPN | Automatización de Cumplimiento basado en Controles CIS
+#  Playbook : Saneamiento CIS Debian Linux 11 v2.0.0
+#  Autor    : Diego Alejandro Pomboza Bonilla
+#  Tutor    : Luis Enrique Mafla Gallegos, PhD.
+#
+#  Descripción:
+#    Aplica correcciones sobre los controles CIS Debian 11 Benchmark v2.0.0
+#    detectados como NO CONFORMES por pb_auditoria_cis_debian11.yml.
+#    Cada tarea primero lee el estado actual (before), aplica el cambio
+#    solo si es necesario (idempotente), y registra el resultado (after).
+#
+#    Genera:
+#      - reportes/<host>_sanea_resumen_<ts>.json   → resumen ejecutivo
+#      - reportes/<host>_sanea_detalle_<ts>.json   → detalle control a control
+#      - logs/ejecuciones.log                      → log acumulativo de trazabilidad
+#
+#  ADVERTENCIA:
+#    Este playbook MODIFICA el sistema.  Ejecutar SIEMPRE en entorno de
+#    laboratorio antes de aplicar en producción.  Ver variable
+#    sanea_modo_prueba para activar --check sin cambios reales.
+#
+#  Uso:
+#    # Modo normal (aplica cambios)
+#    ansible-playbook pb_saneamiento_cis_debian11.yml -i inventario.ini
+#
+#    # Modo simulación (no modifica nada, solo reporta qué cambiaría)
+#    ansible-playbook pb_saneamiento_cis_debian11.yml -i inventario.ini -e "sanea_modo_prueba=true"
+#
+#    # Solo una sección
+#    ansible-playbook pb_saneamiento_cis_debian11.yml -i inventario.ini --tags sanea_5_1
+#
+#  Controles NO automatizables (requieren intervención manual):
+#    - 1.1.2  Opciones de montaje (modifica /etc/fstab → riesgo de inaccesibilidad)
+#    - 1.4    Contraseña GRUB     (requiere definir credencial)
+#    - 7.2    UIDs/GIDs duplicados (decisión de negocio)
+###############################################################################
+
+- name: "CIS Debian 11 Benchmark v2.0.0 — Saneamiento de Cumplimiento"
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    # ── Rutas de salida ──────────────────────────────────────────────────────
+    reportes_dir: "{{ playbook_dir }}/reportes"
+    logs_dir:     "{{ playbook_dir }}/logs"
+
+    # ── Modo prueba: true = no aplica cambios, solo simula (dry-run) ─────────
+    sanea_modo_prueba: false
+
+    # ── Módulos de kernel a deshabilitar ────────────────────────────────────
+    cis_disabled_fs_modules:
+      - cramfs
+      - freevxfs
+      - hfs
+      - hfsplus
+      - jffs2
+      - squashfs
+      - udf
+      - usb-storage
+
+    cis_disabled_net_modules:
+      - dccp
+      - tipc
+      - rds
+      - sctp
+
+    # ── Servicios que deben estar detenidos y deshabilitados ─────────────────
+    cis_disabled_server_services:
+      - autofs
+      - avahi-daemon
+      - isc-dhcp-server
+      - isc-dhcp-server6
+      - bind9
+      - dnsmasq
+      - vsftpd
+      - slapd
+      - dovecot
+      - nfs-kernel-server
+      - nis
+      - cups
+      - rpcbind
+      - rsync
+      - samba
+      - snmpd
+      - tftpd-hpa
+      - squid
+      - xinetd
+      - xserver-xorg-core
+      # NOTA: apache2/nginx se omiten aquí si están en uso institucional.
+      # Descomentar solo en nodos donde NO sean el servicio principal.
+      # - apache2
+      # - nginx
+
+    # ── Paquetes de cliente a desinstalar ────────────────────────────────────
+    cis_disabled_client_packages:
+      - nis
+      - rsh-client
+      - talk
+      - telnet
+      - ldap-utils
+      - ftp
+
+    # ── Archivos cron y permisos esperados ───────────────────────────────────
+    cis_cron_files:
+      - { path: /etc/crontab,      mode: "0600" }
+      - { path: /etc/cron.hourly,  mode: "0700" }
+      - { path: /etc/cron.daily,   mode: "0700" }
+      - { path: /etc/cron.weekly,  mode: "0700" }
+      - { path: /etc/cron.monthly, mode: "0700" }
+      - { path: /etc/cron.d,       mode: "0700" }
+
+    # ── Archivos del sistema y permisos esperados ────────────────────────────
+    cis_system_files:
+      - { path: /etc/passwd,   mode: "0644", owner: root, group: root   }
+      - { path: /etc/passwd-,  mode: "0644", owner: root, group: root   }
+      - { path: /etc/group,    mode: "0644", owner: root, group: root   }
+      - { path: /etc/group-,   mode: "0644", owner: root, group: root   }
+      - { path: /etc/shadow,   mode: "0640", owner: root, group: shadow }
+      - { path: /etc/shadow-,  mode: "0640", owner: root, group: shadow }
+      - { path: /etc/gshadow,  mode: "0640", owner: root, group: shadow }
+      - { path: /etc/gshadow-, mode: "0640", owner: root, group: shadow }
+      - { path: /etc/shells,   mode: "0644", owner: root, group: root   }
+
+    # ── Parámetros sysctl de red ─────────────────────────────────────────────
+    cis_sysctl_params:
+      net.ipv4.ip_forward: 0
+      net.ipv6.conf.all.forwarding: 0
+      net.ipv4.conf.all.send_redirects: 0
+      net.ipv4.conf.default.send_redirects: 0
+      net.ipv4.icmp_ignore_bogus_error_responses: 1
+      net.ipv4.icmp_echo_ignore_broadcasts: 1
+      net.ipv4.conf.all.accept_redirects: 0
+      net.ipv4.conf.default.accept_redirects: 0
+      net.ipv6.conf.all.accept_redirects: 0
+      net.ipv6.conf.default.accept_redirects: 0
+      net.ipv4.conf.all.secure_redirects: 0
+      net.ipv4.conf.default.secure_redirects: 0
+      net.ipv4.conf.all.rp_filter: 1
+      net.ipv4.conf.default.rp_filter: 1
+      net.ipv4.conf.all.accept_source_route: 0
+      net.ipv4.conf.default.accept_source_route: 0
+      net.ipv6.conf.all.accept_source_route: 0
+      net.ipv6.conf.default.accept_source_route: 0
+      net.ipv4.conf.all.log_martians: 1
+      net.ipv4.conf.default.log_martians: 1
+      net.ipv4.tcp_syncookies: 1
+      net.ipv6.conf.all.accept_ra: 0
+      net.ipv6.conf.default.accept_ra: 0
+
+    # ── Inicialización del acumulador de resultados por control ──────────────
+    # Cada tarea de saneamiento agrega entradas a este dict con el formato:
+    #   control_id:
+    #     estado_antes:   compliant | non_compliant
+    #     estado_despues: compliant | non_compliant | no_aplicable
+    #     accion:         ya_cumplia | remediado | no_automatizable | fallido
+    #     detalle:        "descripción libre"
+    sanea_resultados: {}
+
+  # ══════════════════════════════════════════════════════════════════════════
+  #  PRE_TASKS: Directorios, metadatos y snapshot del estado inicial
+  # ══════════════════════════════════════════════════════════════════════════
+  pre_tasks:
+
+    - name: "PRE | Crear directorios de salida en el controlador"
+      run_once: true
+      delegate_to: localhost
+      become: false
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - "{{ reportes_dir }}"
+        - "{{ logs_dir }}"
+      tags: [always]
+
+    - name: "PRE | Capturar usuario operador del controlador"
+      run_once: true
+      delegate_to: localhost
+      become: false
+      ansible.builtin.command: whoami
+      register: _controller_user
+      changed_when: false
+      tags: [always]
+
+    - name: "PRE | Fijar metadatos de ejecución"
+      run_once: true
+      delegate_to: localhost
+      become: false
+      ansible.builtin.set_fact:
+        execution_user:    "{{ _controller_user.stdout | trim }}"
+        execution_ts_file: "{{ ansible_date_time.date }}_{{ ansible_date_time.hour }}{{ ansible_date_time.minute }}{{ ansible_date_time.second }}"
+        execution_ts_iso:  "{{ ansible_date_time.iso8601 }}"
+        execution_nodes:   "{{ ansible_play_hosts | join(', ') }}"
+      tags: [always]
+
+    - name: "PRE | Advertir si se ejecuta en modo prueba"
+      ansible.builtin.debug:
+        msg: "⚠  MODO PRUEBA ACTIVO — No se aplicarán cambios en el sistema"
+      when: sanea_modo_prueba | bool
+      tags: [always]
+
+  # ══════════════════════════════════════════════════════════════════════════
+  #  TASKS PRINCIPALES
+  # ══════════════════════════════════════════════════════════════════════════
+  tasks:
+
+    # ════════════════════════════════════════════════════════════════════════
+    #  SECCIÓN 1.1.1 — Deshabilitar módulos de filesystem no necesarios
+    # ════════════════════════════════════════════════════════════════════════
+
+    - name: "[1.1.1] Leer estado actual de módulos de filesystem"
+      ansible.builtin.shell: |
+        if modprobe -n -v {{ item }} 2>&1 | grep -q "install /bin/true"; then
+          echo "disabled"
+        elif ! lsmod | grep -q "^{{ item | replace('-','_') }} "; then
+          echo "not_loaded"
+        else
+          echo "loaded"
+        fi
+      register: _fs_mod_before
+      loop: "{{ cis_disabled_fs_modules }}"
+      changed_when: false
+      tags: [sanea_1_1_1]
+
+    - name: "[1.1.1] Asegurar entrada install /bin/true en modprobe.d"
+      ansible.builtin.lineinfile:
+        path: "/etc/modprobe.d/cis_disabled_fs.conf"
+        line: "install {{ item.item }} /bin/true"
+        create: true
+        owner: root
+        group: root
+        mode: "0644"
+      loop: "{{ _fs_mod_before.results }}"
+      when:
+        - not sanea_modo_prueba | bool
+        - item.stdout | trim not in ['disabled']
+      tags: [sanea_1_1_1]
+
+    - name: "[1.1.1] Descargar módulo si está cargado"
+      ansible.builtin.command: "modprobe -r {{ item.item }}"
+      loop: "{{ _fs_mod_before.results }}"
+      when:
+        - not sanea_modo_prueba | bool
+        - item.stdout | trim == 'loaded'
+      failed_when: false
+      changed_when: true
+      tags: [sanea_1_1_1]
+
+    - name: "[1.1.1] Leer estado posterior de módulos de filesystem"
+      ansible.builtin.shell: |
+        if modprobe -n -v {{ item }} 2>&1 | grep -q "install /bin/true"; then
+          echo "disabled"
+        elif ! lsmod | grep -q "^{{ item | replace('-','_') }} "; then
+          echo "not_loaded"
+        else
+          echo "loaded"
+        fi
+      register: _fs_mod_after
+      loop: "{{ cis_disabled_fs_modules }}"
+      changed_when: false
+      tags: [sanea_1_1_1]
+
+    - name: "[1.1.1] Registrar resultados en acumulador"
+      ansible.builtin.set_fact:
+        sanea_resultados: >-
+          {{
+            sanea_resultados | combine({
+              '1.1.1_fs_module_' + item.0.item: {
+                "control":       "CIS 1.1.1 — Módulo filesystem: " + item.0.item,
+                "estado_antes":  ("compliant" if item.0.stdout | trim in ['disabled','not_loaded'] else "non_compliant"),
+                "estado_despues":("compliant" if item.1.stdout | trim in ['disabled','not_loaded'] else "non_compliant"),
+                "accion": (
+                  "ya_cumplia"  if item.0.stdout | trim in ['disabled','not_loaded'] else
+                  "remediado"   if item.1.stdout | trim in ['disabled','not_loaded'] else
+                  "fallido"
+                )
+              }
+            })
+          }}
+      loop: "{{ _fs_mod_before.results | zip(_fs_mod_after.results) | list }}"
+      loop_control:
+        label: "{{ item.0.item }}"
+      tags: [sanea_1_1_1]
+
+    # ════════════════════════════════════════════════════════════════════════
+    #  SECCIÓN 1.3 — AppArmor
+    # ════════════════════════════════════════════════════════════════════════
+
+    - name: "[1.3] Leer estado AppArmor antes"
+      ansible.builtin.shell: |
+        dpkg -s apparmor 2>/dev/null | grep -q "Status: install ok" && echo "installed" || echo "not_installed"
+      register: _apparmor_before
+      changed_when: false
+      tags: [sanea_1_3]
+
+    - name: "[1.3] Instalar AppArmor si no está presente"
+      ansible.builtin.apt:
+        name: "{{ item }}"
+        state: present
+        update_cache: true
+      loop:
+        - apparmor
+        - apparmor-utils
+      when:
+        - not sanea_modo_prueba | bool
+        - _apparmor_before.stdout | trim == 'not_installed'
+      tags: [sanea_1_3]
+
+    - name: "[1.3] Habilitar AppArmor en parámetros GRUB"
+      ansible.builtin.lineinfile:
+        path: /etc/default/grub
+        regexp: '^GRUB_CMDLINE_LINUX='
+        line: 'GRUB_CMDLINE_LINUX="apparmor=1 security=apparmor"'
+        backrefs: false
+      register: _grub_apparmor
+      when: not sanea_modo_prueba | bool
+      notify: update_grub
+      tags: [sanea_1_3]
+
+    - name: "[1.3] Habilitar y arrancar servicio apparmor"
+      ansible.builtin.systemd:
+        name: apparmor
+        enabled: true
+        state: started
+      when: not sanea_modo_prueba | bool
+      failed_when: false
+      tags: [sanea_1_3]
+
+    - name: "[1.3] Leer estado AppArmor después"
+      ansible.builtin.shell: |
+        dpkg -s apparmor 2>/dev/null | grep -q "Status: install ok" && echo "installed" || echo "not_installed"
+      register: _apparmor_after
+      changed_when: false
+      tags: [sanea_1_3]
+
+    - name: "[1.3] Registrar resultado AppArmor"
+      ansible.builtin.set_fact:
+        sanea_resultados: >-
+          {{
+            sanea_resultados | combine({
+              '1.3_apparmor': {
+                "control":       "CIS 1.3 — AppArmor",
+                "estado_antes":  ("compliant" if _apparmor_before.stdout | trim == 'installed' else "non_compliant"),
+                "estado_despues":("compliant" if _apparmor_after.stdout  | trim == 'installed' else "non_compliant"),
+                "accion": (
+                  "ya_cumplia" if _apparmor_before.stdout | trim == 'installed' else
+                  "remediado"  if _apparmor_after.stdout  | trim == 'installed' else
+                  "fallido"
+                )
+              }
+            })
+          }}
+      tags: [sanea_1_3]
+
+    # ════════════════════════════════════════════════════════════════════════
+    #  SECCIÓN 1.5 — Process Hardening
+    # ════════════════════════════════════════════════════════════════════════
+
+    - name: "[1.5.1] Leer ASLR antes"
+      ansible.builtin.command: sysctl -n kernel.randomize_va_space
+      register: _aslr_before
+      changed_when: false
+      tags: [sanea_1_5]
+
+    - name: "[1.5.1] Aplicar ASLR = 2"
+      ansible.builtin.sysctl:
+        name: kernel.randomize_va_space
+        value: "2"
+        state: present
+        sysctl_file: /etc/sysctl.d/99-cis-hardening.conf
+        reload: true
+      when: not sanea_modo_prueba | bool
+      tags: [sanea_1_5]
+
+    - name: "[1.5.2] Aplicar ptrace_scope = 1"
+      ansible.builtin.sysctl:
+        name: kernel.yama.ptrace_scope
+        value: "1"
+        state: present
+        sysctl_file: /etc/sysctl.d/99-cis-hardening.conf
+        reload: true
+      when: not sanea_modo_prueba | bool
+      failed_when: false
+      tags: [sanea_1_5]
+
+    - name: "[1.5.3] Deshabilitar core dumps — limits.conf"
+      ansible.builtin.lineinfile:
+        path: /etc/security/limits.conf
+        line: "* hard core 0"
+        create: true
+      when: not sanea_modo_prueba | bool
+      tags: [sanea_1_5]
+
+    - name: "[1.5.3] Deshabilitar core dumps — sysctl fs.suid_dumpable"
+      ansible.builtin.sysctl:
+        name: fs.suid_dumpable
+        value: "0"
+        state: present
+        sysctl_file: /etc/sysctl.d/99-cis-hardening.conf
+        reload: true
+      when: not sanea_modo_prueba | bool
+      tags: [sanea_1_5]
+
+    - name: "[1.5.4] Desinstalar prelink si está presente"
+      ansible.builtin.apt:
+        name: prelink
+        state: absent
+        purge: true
+      when: not sanea_modo_prueba | bool
+      failed_when: false
+      tags: [sanea_1_5]
+
+    - name: "[1.5.5] Deshabilitar apport si está presente"
+      ansible.builtin.systemd:
+        name: apport
+        enabled: false
+        state: stopped
+      when: not sanea_modo_prueba | bool
+      failed_when: false
+      tags: [sanea_1_5]
+
+    - name: "[1.5] Leer estado process hardening después"
+      ansible.builtin.shell: |
+        aslr=$(sysctl -n kernel.randomize_va_space 2>/dev/null)
+        echo "$aslr"
+      register: _aslr_after
+      changed_when: false
+      tags: [sanea_1_5]
+
+    - name: "[1.5] Registrar resultado Process Hardening"
+      ansible.builtin.set_fact:
+        sanea_resultados: >-
+          {{
+            sanea_resultados | combine({
+              '1.5_process_hardening': {
+                "control":       "CIS 1.5 — Process Hardening",
+                "estado_antes":  ("compliant" if _aslr_before.stdout | trim == '2' else "non_compliant"),
+                "estado_despues":("compliant" if _aslr_after.stdout  | trim == '2' else "non_compliant"),
+                "accion": (
+                  "ya_cumplia" if _aslr_before.stdout | trim == '2' else
+                  "remediado"  if _aslr_after.stdout  | trim == '2' else
+                  "fallido"
+                ),
+                "detalle": "ASLR antes=" + _aslr_before.stdout | trim + " despues=" + _aslr_after.stdout | trim
+              }
+            })
+          }}
+      tags: [sanea_1_5]
+
+    # ════════════════════════════════════════════════════════════════════════
+    #  SECCIÓN 2.1 — Deshabilitar servicios innecesarios
+    # ════════════════════════════════════════════════════════════════════════
+
+    - name: "[2.1] Leer estado de servicios antes"
+      ansible.builtin.shell: |
+        if systemctl list-unit-files --type=service 2>/dev/null | grep -q "^{{ item }}.service"; then
+          active=$(systemctl is-active  {{ item }} 2>/dev/null)
+          enabled=$(systemctl is-enabled {{ item }} 2>/dev/null)
+          echo "${active}|${enabled}"
+        else
+          echo "not_installed|not_installed"
+        fi
+      register: _svc_before
+      loop: "{{ cis_disabled_server_services }}"
+      changed_when: false
+      tags: [sanea_2_1]
+
+    - name: "[2.1] Detener y deshabilitar servicios no conformes"
+      ansible.builtin.systemd:
+        name: "{{ item.item }}"
+        state: stopped
+        enabled: false
+      loop: "{{ _svc_before.results }}"
+      when:
+        - not sanea_modo_prueba | bool
+        - "'not_installed' not in item.stdout"
+        - "'inactive' not in item.stdout or 'disabled' not in item.stdout"
+      failed_when: false
+      loop_control:
+        label: "{{ item.item }}"
+      tags: [sanea_2_1]
+
+    - name: "[2.1] Leer estado de servicios después"
+      ansible.builtin.shell: |
+        if systemctl list-unit-files --type=service 2>/dev/null | grep -q "^{{ item }}.service"; then
+          active=$(systemctl is-active  {{ item }} 2>/dev/null)
+          enabled=$(systemctl is-enabled {{ item }} 2>/dev/null)
+          echo "${active}|${enabled}"
+        else
+          echo "not_installed|not_installed"
+        fi
+      register: _svc_after
+      loop: "{{ cis_disabled_server_services }}"
+      changed_when: false
+      tags: [sanea_2_1]
+
+    - name: "[2.1] Registrar resultados servicios"
+      ansible.builtin.set_fact:
+        sanea_resultados: >-
+          {{
+            sanea_resultados | combine({
+              '2.1_service_' + item.0.item: {
+                "control":       "CIS 2.1 — Servicio: " + item.0.item,
+                "estado_antes":  ("compliant" if ('not_installed' in item.0.stdout or ('inactive' in item.0.stdout and 'disabled' in item.0.stdout)) else "non_compliant"),
+                "estado_despues":("compliant" if ('not_installed' in item.1.stdout or ('inactive' in item.1.stdout and 'disabled' in item.1.stdout)) else "non_compliant"),
+                "accion": (
+                  "ya_cumplia" if ('not_installed' in item.0.stdout or ('inactive' in item.0.stdout and 'disabled' in item.0.stdout)) else
+                  "remediado"  if ('not_installed' in item.1.stdout or ('inactive' in item.1.stdout and 'disabled' in item.1.stdout)) else
+                  "fallido"
+                )
+              }
+            })
+          }}
+      loop: "{{ _svc_before.results | zip(_svc_after.results) | list }}"
+      loop_control:
+        label: "{{ item.0.item }}"
+      tags: [sanea_2_1]
+
+    # ════════════════════════════════════════════════════════════════════════
+    #  SECCIÓN 2.2 — Eliminar paquetes de cliente no deseados
+    # ════════════════════════════════════════════════════════════════════════
+
+    - name: "[2.2] Leer estado de paquetes de cliente antes"
+      ansible.builtin.command: dpkg -s {{ item }}
+      register: _pkg_before
+      loop: "{{ cis_disabled_client_packages }}"
+      changed_when: false
+      failed_when: false
+      tags: [sanea_2_2]
+
+    - name: "[2.2] Desinstalar paquetes no deseados"
+      ansible.builtin.apt:
+        name: "{{ item.item }}"
+        state: absent
+        purge: true
+      loop: "{{ _pkg_before.results }}"
+      when:
+        - not sanea_modo_prueba | bool
+        - item.rc == 0
+      loop_control:
+        label: "{{ item.item }}"
+      tags: [sanea_2_2]
+
+    - name: "[2.2] Leer estado de paquetes de cliente después"
+      ansible.builtin.command: dpkg -s {{ item }}
+      register: _pkg_after
+      loop: "{{ cis_disabled_client_packages }}"
+      changed_when: false
+      failed_when: false
+      tags: [sanea_2_2]
+
+    - name: "[2.2] Registrar resultados paquetes"
+      ansible.builtin.set_fact:
+        sanea_resultados: >-
+          {{
+            sanea_resultados | combine({
+              '2.2_package_' + item.0.item: {
+                "control":       "CIS 2.2 — Paquete cliente: " + item.0.item,
+                "estado_antes":  ("non_compliant" if item.0.rc == 0 else "compliant"),
+                "estado_despues":("non_compliant" if item.1.rc == 0 else "compliant"),
+                "accion": (
+                  "ya_cumplia" if item.0.rc != 0 else
+                  "remediado"  if item.1.rc != 0 else
+                  "fallido"
+                )
+              }
+            })
+          }}
+      loop: "{{ _pkg_before.results | zip(_pkg_after.results) | list }}"
+      loop_control:
+        label: "{{ item.0.item }}"
+      tags: [sanea_2_2]
+
+    # ════════════════════════════════════════════════════════════════════════
+    #  SECCIÓN 3.2 — Deshabilitar módulos de red no necesarios
+    # ════════════════════════════════════════════════════════════════════════
+
+    - name: "[3.2] Leer estado módulos de red antes"
+      ansible.builtin.shell: |
+        if modprobe -n -v {{ item }} 2>&1 | grep -q "install /bin/true"; then
+          echo "disabled"
+        elif ! lsmod | grep -q "^{{ item | replace('-','_') }} "; then
+          echo "not_loaded"
+        else
+          echo "loaded"
+        fi
+      register: _netmod_before
+      loop: "{{ cis_disabled_net_modules }}"
+      changed_when: false
+      tags: [sanea_3_2]
+
+    - name: "[3.2] Crear regla modprobe para módulos de red"
+      ansible.builtin.lineinfile:
+        path: /etc/modprobe.d/cis_disabled_net.conf
+        line: "install {{ item.item }} /bin/true"
+        create: true
+        owner: root
+        group: root
+        mode: "0644"
+      loop: "{{ _netmod_before.results }}"
+      when:
+        - not sanea_modo_prueba | bool
+        - item.stdout | trim not in ['disabled']
+      loop_control:
+        label: "{{ item.item }}"
+      tags: [sanea_3_2]
+
+    - name: "[3.2] Descargar módulos de red cargados"
+      ansible.builtin.command: "modprobe -r {{ item.item }}"
+      loop: "{{ _netmod_before.results }}"
+      when:
+        - not sanea_modo_prueba | bool
+        - item.stdout | trim == 'loaded'
+      failed_when: false
+      changed_when: true
+      loop_control:
+        label: "{{ item.item }}"
+      tags: [sanea_3_2]
+
+    - name: "[3.2] Leer estado módulos de red después"
+      ansible.builtin.shell: |
+        if modprobe -n -v {{ item }} 2>&1 | grep -q "install /bin/true"; then
+          echo "disabled"
+        elif ! lsmod | grep -q "^{{ item | replace('-','_') }} "; then
+          echo "not_loaded"
+        else
+          echo "loaded"
+        fi
+      register: _netmod_after
+      loop: "{{ cis_disabled_net_modules }}"
+      changed_when: false
+      tags: [sanea_3_2]
+
+    - name: "[3.2] Registrar resultados módulos de red"
+      ansible.builtin.set_fact:
+        sanea_resultados: >-
+          {{
+            sanea_resultados | combine({
+              '3.2_netmod_' + item.0.item: {
+                "control":       "CIS 3.2 — Módulo red: " + item.0.item,
+                "estado_antes":  ("compliant" if item.0.stdout | trim in ['disabled','not_loaded'] else "non_compliant"),
+                "estado_despues":("compliant" if item.1.stdout | trim in ['disabled','not_loaded'] else "non_compliant"),
+                "accion": (
+                  "ya_cumplia" if item.0.stdout | trim in ['disabled','not_loaded'] else
+                  "remediado"  if item.1.stdout | trim in ['disabled','not_loaded'] else
+                  "fallido"
+                )
+              }
+            })
+          }}
+      loop: "{{ _netmod_before.results | zip(_netmod_after.results) | list }}"
+      loop_control:
+        label: "{{ item.0.item }}"
+      tags: [sanea_3_2]
+
+    # ════════════════════════════════════════════════════════════════════════
+    #  SECCIÓN 3.3 — Parámetros sysctl de red
+    # ════════════════════════════════════════════════════════════════════════
+
+    - name: "[3.3] Leer valores sysctl antes"
+      ansible.builtin.shell: |
+        sysctl -n {{ item.key }} 2>/dev/null || echo "not_set"
+      register: _sysctl_before
+      loop: "{{ cis_sysctl_params | dict2items }}"
+      changed_when: false
+      tags: [sanea_3_3]
+
+    - name: "[3.3] Aplicar parámetros sysctl de red"
+      ansible.builtin.sysctl:
+        name: "{{ item.key }}"
+        value: "{{ item.value }}"
+        state: present
+        sysctl_file: /etc/sysctl.d/99-cis-network.conf
+        reload: true
+      loop: "{{ cis_sysctl_params | dict2items }}"
+      when: not sanea_modo_prueba | bool
+      loop_control:
+        label: "{{ item.key }}"
+      tags: [sanea_3_3]
+
+    - name: "[3.3] Leer valores sysctl después"
+      ansible.builtin.shell: |
+        sysctl -n {{ item.key }} 2>/dev/null || echo "not_set"
+      register: _sysctl_after
+      loop: "{{ cis_sysctl_params | dict2items }}"
+      changed_when: false
+      tags: [sanea_3_3]
+
+    - name: "[3.3] Registrar resultados sysctl"
+      ansible.builtin.set_fact:
+        sanea_resultados: >-
+          {{
+            sanea_resultados | combine({
+              '3.3_sysctl_' + item.0.item.key: {
+                "control":       "CIS 3.3 — sysctl: " + item.0.item.key,
+                "valor_esperado": item.0.item.value | string,
+                "estado_antes":  ("compliant" if item.0.stdout | trim == item.0.item.value | string else "non_compliant"),
+                "estado_despues":("compliant" if item.1.stdout | trim == item.0.item.value | string else "non_compliant"),
+                "valor_antes":   item.0.stdout | trim,
+                "valor_despues": item.1.stdout | trim,
+                "accion": (
+                  "ya_cumplia" if item.0.stdout | trim == item.0.item.value | string else
+                  "remediado"  if item.1.stdout | trim == item.0.item.value | string else
+                  "fallido"
+                )
+              }
+            })
+          }}
+      loop: "{{ _sysctl_before.results | zip(_sysctl_after.results) | list }}"
+      loop_control:
+        label: "{{ item.0.item.key }}"
+      tags: [sanea_3_3]
+
+    # ════════════════════════════════════════════════════════════════════════
+    #  SECCIÓN 4 — Firewall UFW
+    # ════════════════════════════════════════════════════════════════════════
+
+    - name: "[4] Leer estado UFW antes"
+      ansible.builtin.shell: |
+        dpkg -s ufw 2>/dev/null | grep -q "Status: install ok" && echo "installed" || echo "not_installed"
+      register: _ufw_installed_before
+      changed_when: false
+      tags: [sanea_4]
+
+    - name: "[4] Instalar UFW si no está presente"
+      ansible.builtin.apt:
+        name: ufw
+        state: present
+        update_cache: true
+      when:
+        - not sanea_modo_prueba | bool
+        - _ufw_installed_before.stdout | trim == 'not_installed'
+      tags: [sanea_4]
+
+    - name: "[4] Establecer política por defecto UFW: deny incoming, deny forward"
+      community.general.ufw:
+        policy: deny
+        direction: "{{ item }}"
+      loop:
+        - incoming
+        - forward
+      when: not sanea_modo_prueba | bool
+      failed_when: false
+      tags: [sanea_4]
+
+    - name: "[4] Establecer política por defecto UFW: allow outgoing"
+      community.general.ufw:
+        policy: allow
+        direction: outgoing
+      when: not sanea_modo_prueba | bool
+      failed_when: false
+      tags: [sanea_4]
+
+    - name: "[4] Permitir SSH antes de habilitar UFW (prevenir bloqueo)"
+      community.general.ufw:
+        rule: allow
+        port: "{{ ansible_port | default('22') }}"
+        proto: tcp
+      when: not sanea_modo_prueba | bool
+      failed_when: false
+      tags: [sanea_4]
+
+    - name: "[4] Habilitar UFW"
+      community.general.ufw:
+        state: enabled
+      when: not sanea_modo_prueba | bool
+      failed_when: false
+      tags: [sanea_4]
+
+    - name: "[4] Leer estado UFW después"
+      ansible.builtin.shell: |
+        ufw status 2>/dev/null | grep -q "Status: active" && echo "active" || echo "inactive"
+      register: _ufw_after
+      changed_when: false
+      tags: [sanea_4]
+
+    - name: "[4] Registrar resultado Firewall"
+      ansible.builtin.set_fact:
+        sanea_resultados: >-
+          {{
+            sanea_resultados | combine({
+              '4_firewall_ufw': {
+                "control":       "CIS 4 — Firewall UFW",
+                "estado_antes":  ("non_compliant" if _ufw_installed_before.stdout | trim == 'not_installed' else "compliant"),
+                "estado_despues":("compliant" if _ufw_after.stdout | trim == 'active' else "non_compliant"),
+                "accion": (
+                  "ya_cumplia" if _ufw_installed_before.stdout | trim != 'not_installed' else
+                  "remediado"  if _ufw_after.stdout | trim == 'active' else
+                  "fallido"
+                )
+              }
+            })
+          }}
+      tags: [sanea_4]
+
+    # ════════════════════════════════════════════════════════════════════════
+    #  SECCIÓN 5.1 — SSH Server
+    # ════════════════════════════════════════════════════════════════════════
+
+    - name: "[5.1] Leer configuración sshd antes"
+      ansible.builtin.command: sshd -T
+      register: _sshd_before
+      changed_when: false
+      failed_when: false
+      tags: [sanea_5_1]
+
+    - name: "[5.1] Respaldar sshd_config original"
+      ansible.builtin.copy:
+        src: /etc/ssh/sshd_config
+        dest: "/etc/ssh/sshd_config.bak_{{ execution_ts_file }}"
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0600"
+      when: not sanea_modo_prueba | bool
+      failed_when: false
+      tags: [sanea_5_1]
+
+    - name: "[5.1] Aplicar parámetros CIS en sshd_config"
+      ansible.builtin.lineinfile:
+        path: /etc/ssh/sshd_config
+        regexp: "^#?\\s*{{ item.key }}\\s"
+        line: "{{ item.key }} {{ item.value }}"
+        state: present
+        backup: false
+      loop:
+        - { key: PermitEmptyPasswords,    value: "no"   }
+        - { key: PermitRootLogin,         value: "no"   }
+        - { key: PermitUserEnvironment,   value: "no"   }
+        - { key: UsePAM,                  value: "yes"  }
+        - { key: IgnoreRhosts,            value: "yes"  }
+        - { key: HostbasedAuthentication, value: "no"   }
+        - { key: GSSAPIAuthentication,    value: "no"   }
+        - { key: X11Forwarding,           value: "no"   }
+        - { key: MaxAuthTries,            value: "4"    }
+        - { key: MaxSessions,             value: "10"   }
+        - { key: ClientAliveInterval,     value: "300"  }
+        - { key: ClientAliveCountMax,     value: "3"    }
+        - { key: LogLevel,                value: "VERBOSE" }
+        - { key: LoginGraceTime,          value: "60"   }
+        - { key: Ciphers,                 value: "aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes192-ctr,aes128-ctr" }
+        - { key: MACs,                    value: "hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com,hmac-sha2-512,hmac-sha2-256" }
+        - { key: KexAlgorithms,           value: "curve25519-sha256,curve25519-sha256@libssh.org,ecdh-sha2-nistp256" }
+      when: not sanea_modo_prueba | bool
+      notify: reload_sshd
+      loop_control:
+        label: "{{ item.key }}"
+      tags: [sanea_5_1]
+
+    - name: "[5.1] Aplicar permisos correctos a sshd_config"
+      ansible.builtin.file:
+        path: /etc/ssh/sshd_config
+        owner: root
+        group: root
+        mode: "0600"
+      when: not sanea_modo_prueba | bool
+      tags: [sanea_5_1]
+
+    - name: "[5.1] Leer configuración sshd después"
+      ansible.builtin.command: sshd -T
+      register: _sshd_after
+      changed_when: false
+      failed_when: false
+      tags: [sanea_5_1]
+
+    - name: "[5.1] Registrar resultado SSH"
+      ansible.builtin.set_fact:
+        sanea_resultados: >-
+          {{
+            sanea_resultados | combine({
+              '5.1_ssh_server': {
+                "control":       "CIS 5.1 — SSH Server",
+                "estado_antes":  ("compliant" if 'permitrootlogin no' in _sshd_before.stdout | lower and 'permitemptypasswords no' in _sshd_before.stdout | lower else "non_compliant"),
+                "estado_despues":("compliant" if 'permitrootlogin no' in _sshd_after.stdout  | lower and 'permitemptypasswords no' in _sshd_after.stdout  | lower else "non_compliant"),
+                "accion": (
+                  "ya_cumplia" if ('permitrootlogin no' in _sshd_before.stdout | lower and 'permitemptypasswords no' in _sshd_before.stdout | lower) else
+                  "remediado"  if ('permitrootlogin no' in _sshd_after.stdout  | lower and 'permitemptypasswords no' in _sshd_after.stdout  | lower) else
+                  "fallido"
+                ),
+                "detalle": "Backup en /etc/ssh/sshd_config.bak_" + execution_ts_file
+              }
+            })
+          }}
+      tags: [sanea_5_1]
+
+    # ════════════════════════════════════════════════════════════════════════
+    #  SECCIÓN 5.2 — Sudo
+    # ════════════════════════════════════════════════════════════════════════
+
+    - name: "[5.2] Leer configuración sudo antes"
+      ansible.builtin.shell: |
+        grep -rE '^\s*Defaults\s+use_pty' /etc/sudoers /etc/sudoers.d/ 2>/dev/null \
+          && echo "pty_ok" || echo "pty_missing"
+      register: _sudo_before
+      changed_when: false
+      tags: [sanea_5_2]
+
+    - name: "[5.2] Crear archivo CIS sudoers drop-in"
+      ansible.builtin.copy:
+        dest: /etc/sudoers.d/99-cis-hardening
+        content: |
+          # CIS Debian 11 Benchmark — controles 5.2.2 y 5.2.3
+          # Generado por pb_saneamiento_cis_debian11.yml
+          Defaults use_pty
+          Defaults logfile="/var/log/sudo.log"
+        owner: root
+        group: root
+        mode: "0440"
+        validate: "visudo -cf %s"
+      when: not sanea_modo_prueba | bool
+      tags: [sanea_5_2]
+
+    - name: "[5.2] Restringir acceso a su con pam_wheel"
+      ansible.builtin.lineinfile:
+        path: /etc/pam.d/su
+        regexp: "^#?\\s*auth\\s+required\\s+pam_wheel.so"
+        line: "auth required pam_wheel.so"
+        state: present
+      when: not sanea_modo_prueba | bool
+      tags: [sanea_5_2]
+
+    - name: "[5.2] Leer configuración sudo después"
+      ansible.builtin.shell: |
+        grep -rE '^\s*Defaults\s+use_pty' /etc/sudoers /etc/sudoers.d/ 2>/dev/null \
+          && echo "pty_ok" || echo "pty_missing"
+      register: _sudo_after
+      changed_when: false
+      tags: [sanea_5_2]
+
+    - name: "[5.2] Registrar resultado Sudo"
+      ansible.builtin.set_fact:
+        sanea_resultados: >-
+          {{
+            sanea_resultados | combine({
+              '5.2_sudo': {
+                "control":       "CIS 5.2 — Sudo",
+                "estado_antes":  ("compliant" if _sudo_before.stdout | trim == 'pty_ok' else "non_compliant"),
+                "estado_despues":("compliant" if _sudo_after.stdout  | trim == 'pty_ok' else "non_compliant"),
+                "accion": (
+                  "ya_cumplia" if _sudo_before.stdout | trim == 'pty_ok' else
+                  "remediado"  if _sudo_after.stdout  | trim == 'pty_ok' else
+                  "fallido"
+                )
+              }
+            })
+          }}
+      tags: [sanea_5_2]
+
+    # ════════════════════════════════════════════════════════════════════════
+    #  SECCIÓN 5.3 — PAM
+    # ════════════════════════════════════════════════════════════════════════
+
+    - name: "[5.3] Leer minlen PAM antes"
+      ansible.builtin.shell: |
+        grep -E '^\s*minlen\s*=' /etc/security/pwquality.conf 2>/dev/null | \
+        awk -F= '{print $2}' | tr -d ' ' | head -1 || echo "0"
+      register: _pam_before
+      changed_when: false
+      tags: [sanea_5_3]
+
+    - name: "[5.3] Instalar libpam-pwquality"
+      ansible.builtin.apt:
+        name: libpam-pwquality
+        state: present
+      when: not sanea_modo_prueba | bool
+      tags: [sanea_5_3]
+
+    - name: "[5.3] Configurar pwquality.conf (política de contraseñas)"
+      ansible.builtin.blockinfile:
+        path: /etc/security/pwquality.conf
+        marker: "# {mark} CIS 5.3 — pb_saneamiento_cis_debian11"
+        block: |
+          minlen  = 14
+          minclass = 4
+          dcredit = -1
+          ucredit = -1
+          ocredit = -1
+          lcredit = -1
+          maxrepeat = 3
+          gecoscheck = 1
+          dictcheck = 1
+      when: not sanea_modo_prueba | bool
+      tags: [sanea_5_3]
+
+    - name: "[5.3] Configurar faillock.conf (bloqueo por intentos fallidos)"
+      ansible.builtin.blockinfile:
+        path: /etc/security/faillock.conf
+        create: true
+        marker: "# {mark} CIS 5.3 — pb_saneamiento_cis_debian11"
+        block: |
+          deny = 5
+          fail_interval = 900
+          unlock_time = 600
+      when: not sanea_modo_prueba | bool
+      tags: [sanea_5_3]
+
+    - name: "[5.3] Leer minlen PAM después"
+      ansible.builtin.shell: |
+        grep -E '^\s*minlen\s*=' /etc/security/pwquality.conf 2>/dev/null | \
+        awk -F= '{print $2}' | tr -d ' ' | head -1 || echo "0"
+      register: _pam_after
+      changed_when: false
+      tags: [sanea_5_3]
+
+    - name: "[5.3] Registrar resultado PAM"
+      ansible.builtin.set_fact:
+        sanea_resultados: >-
+          {{
+            sanea_resultados | combine({
+              '5.3_pam': {
+                "control":        "CIS 5.3 — PAM",
+                "estado_antes":   ("compliant" if _pam_before.stdout | trim | int >= 14 else "non_compliant"),
+                "estado_despues": ("compliant" if _pam_after.stdout  | trim | int >= 14 else "non_compliant"),
+                "valor_antes":    _pam_before.stdout | trim,
+                "valor_despues":  _pam_after.stdout  | trim,
+                "accion": (
+                  "ya_cumplia" if _pam_before.stdout | trim | int >= 14 else
+                  "remediado"  if _pam_after.stdout  | trim | int >= 14 else
+                  "fallido"
+                )
+              }
+            })
+          }}
+      tags: [sanea_5_3]
+
+    # ════════════════════════════════════════════════════════════════════════
+    #  SECCIÓN 5.4 — Cuentas y Entorno de Usuario
+    # ════════════════════════════════════════════════════════════════════════
+
+    - name: "[5.4] Leer PASS_MAX_DAYS antes"
+      ansible.builtin.shell: |
+        grep -E '^\s*PASS_MAX_DAYS' /etc/login.defs | awk '{print $2}' || echo "99999"
+      register: _passmax_before
+      changed_when: false
+      tags: [sanea_5_4]
+
+    - name: "[5.4.1.1] Establecer PASS_MAX_DAYS = 365"
+      ansible.builtin.lineinfile:
+        path: /etc/login.defs
+        regexp: "^\\s*PASS_MAX_DAYS"
+        line: "PASS_MAX_DAYS   365"
+      when: not sanea_modo_prueba | bool
+      tags: [sanea_5_4]
+
+    - name: "[5.4.1.3] Establecer PASS_WARN_AGE = 7"
+      ansible.builtin.lineinfile:
+        path: /etc/login.defs
+        regexp: "^\\s*PASS_WARN_AGE"
+        line: "PASS_WARN_AGE   7"
+      when: not sanea_modo_prueba | bool
+      tags: [sanea_5_4]
+
+    - name: "[5.4.2.5] Deshabilitar login root por SSH (refuerzo vía sshd ya aplicado)"
+      ansible.builtin.lineinfile:
+        path: /etc/securetty
+        regexp: ".*"
+        state: absent
+      when: not sanea_modo_prueba | bool
+      failed_when: false
+      tags: [sanea_5_4]
+
+    - name: "[5.4] Leer PASS_MAX_DAYS después"
+      ansible.builtin.shell: |
+        grep -E '^\s*PASS_MAX_DAYS' /etc/login.defs | awk '{print $2}' || echo "99999"
+      register: _passmax_after
+      changed_when: false
+      tags: [sanea_5_4]
+
+    - name: "[5.4] Registrar resultado User Accounts"
+      ansible.builtin.set_fact:
+        sanea_resultados: >-
+          {{
+            sanea_resultados | combine({
+              '5.4_user_accounts': {
+                "control":        "CIS 5.4 — User Accounts",
+                "estado_antes":   ("compliant" if _passmax_before.stdout | trim | int <= 365 else "non_compliant"),
+                "estado_despues": ("compliant" if _passmax_after.stdout  | trim | int <= 365 else "non_compliant"),
+                "valor_antes":    "PASS_MAX_DAYS=" + _passmax_before.stdout | trim,
+                "valor_despues":  "PASS_MAX_DAYS=" + _passmax_after.stdout  | trim,
+                "accion": (
+                  "ya_cumplia" if _passmax_before.stdout | trim | int <= 365 else
+                  "remediado"  if _passmax_after.stdout  | trim | int <= 365 else
+                  "fallido"
+                )
+              }
+            })
+          }}
+      tags: [sanea_5_4]
+
+    # ════════════════════════════════════════════════════════════════════════
+    #  SECCIÓN 6.1 — AIDE (Integridad del Sistema)
+    # ════════════════════════════════════════════════════════════════════════
+
+    - name: "[6.1] Leer estado AIDE antes"
+      ansible.builtin.command: dpkg -s aide
+      register: _aide_before
+      changed_when: false
+      failed_when: false
+      tags: [sanea_6_1]
+
+    - name: "[6.1.1] Instalar AIDE"
+      ansible.builtin.apt:
+        name: aide
+        state: present
+      when:
+        - not sanea_modo_prueba | bool
+        - _aide_before.rc != 0
+      tags: [sanea_6_1]
+
+    - name: "[6.1.1] Inicializar base de datos AIDE (solo si recién instalado)"
+      ansible.builtin.command: aideinit
+      when:
+        - not sanea_modo_prueba | bool
+        - _aide_before.rc != 0
+      failed_when: false
+      changed_when: true
+      tags: [sanea_6_1]
+
+    - name: "[6.1.2] Crear cron diario para AIDE"
+      ansible.builtin.cron:
+        name: "CIS 6.1 — AIDE integrity check"
+        minute: "0"
+        hour:   "5"
+        job:    "/usr/bin/aide --check 2>&1 | /usr/bin/logger -t aide"
+        user:   root
+        state:  present
+      when: not sanea_modo_prueba | bool
+      tags: [sanea_6_1]
+
+    - name: "[6.1] Leer estado AIDE después"
+      ansible.builtin.command: dpkg -s aide
+      register: _aide_after
+      changed_when: false
+      failed_when: false
+      tags: [sanea_6_1]
+
+    - name: "[6.1] Registrar resultado AIDE"
+      ansible.builtin.set_fact:
+        sanea_resultados: >-
+          {{
+            sanea_resultados | combine({
+              '6.1_aide': {
+                "control":       "CIS 6.1 — AIDE",
+                "estado_antes":  ("compliant" if _aide_before.rc == 0 else "non_compliant"),
+                "estado_despues":("compliant" if _aide_after.rc  == 0 else "non_compliant"),
+                "accion": (
+                  "ya_cumplia" if _aide_before.rc == 0 else
+                  "remediado"  if _aide_after.rc  == 0 else
+                  "fallido"
+                )
+              }
+            })
+          }}
+      tags: [sanea_6_1]
+
+    # ════════════════════════════════════════════════════════════════════════
+    #  SECCIÓN 6.2 — Journald
+    # ════════════════════════════════════════════════════════════════════════
+
+    - name: "[6.2] Leer configuración journald antes"
+      ansible.builtin.shell: |
+        grep -E '^\s*Storage\s*=' /etc/systemd/journald.conf 2>/dev/null | \
+        awk -F= '{print $2}' | tr -d ' ' || echo "not_set"
+      register: _journald_before
+      changed_when: false
+      tags: [sanea_6_2]
+
+    - name: "[6.2] Configurar journald.conf conforme CIS"
+      ansible.builtin.blockinfile:
+        path: /etc/systemd/journald.conf
+        marker: "# {mark} CIS 6.2 — pb_saneamiento_cis_debian11"
+        insertafter: "\\[Journal\\]"
+        block: |
+          Storage=persistent
+          Compress=yes
+          ForwardToSyslog=no
+      when: not sanea_modo_prueba | bool
+      notify: restart_journald
+      tags: [sanea_6_2]
+
+    - name: "[6.2] Leer configuración journald después"
+      ansible.builtin.shell: |
+        grep -E '^\s*Storage\s*=' /etc/systemd/journald.conf 2>/dev/null | \
+        awk -F= '{print $2}' | tr -d ' ' || echo "not_set"
+      register: _journald_after
+      changed_when: false
+      tags: [sanea_6_2]
+
+    - name: "[6.2] Registrar resultado Journald"
+      ansible.builtin.set_fact:
+        sanea_resultados: >-
+          {{
+            sanea_resultados | combine({
+              '6.2_journald': {
+                "control":        "CIS 6.2 — Journald",
+                "estado_antes":   ("compliant" if _journald_before.stdout | trim | lower == 'persistent' else "non_compliant"),
+                "estado_despues": ("compliant" if _journald_after.stdout  | trim | lower == 'persistent' else "non_compliant"),
+                "valor_antes":    "Storage=" + _journald_before.stdout | trim,
+                "valor_despues":  "Storage=" + _journald_after.stdout  | trim,
+                "accion": (
+                  "ya_cumplia" if _journald_before.stdout | trim | lower == 'persistent' else
+                  "remediado"  if _journald_after.stdout  | trim | lower == 'persistent' else
+                  "fallido"
+                )
+              }
+            })
+          }}
+      tags: [sanea_6_2]
+
+    # ════════════════════════════════════════════════════════════════════════
+    #  SECCIÓN 6.4 — Auditd
+    # ════════════════════════════════════════════════════════════════════════
+
+    - name: "[6.4] Leer estado auditd antes"
+      ansible.builtin.shell: |
+        dpkg -s auditd 2>/dev/null | grep -q "Status: install ok" && echo "installed" || echo "not_installed"
+      register: _auditd_before
+      changed_when: false
+      tags: [sanea_6_4]
+
+    - name: "[6.4.1] Instalar y habilitar auditd"
+      ansible.builtin.apt:
+        name: auditd
+        state: present
+      when:
+        - not sanea_modo_prueba | bool
+        - _auditd_before.stdout | trim == 'not_installed'
+      tags: [sanea_6_4]
+
+    - name: "[6.4.1] Habilitar auditd en systemd"
+      ansible.builtin.systemd:
+        name: auditd
+        enabled: true
+        state: started
+      when: not sanea_modo_prueba | bool
+      failed_when: false
+      tags: [sanea_6_4]
+
+    - name: "[6.4.1.3] Agregar audit=1 al GRUB"
+      ansible.builtin.lineinfile:
+        path: /etc/default/grub
+        regexp: '^GRUB_CMDLINE_LINUX='
+        line:   'GRUB_CMDLINE_LINUX="audit=1 audit_backlog_limit=8192"'
+      when: not sanea_modo_prueba | bool
+      notify: update_grub
+      tags: [sanea_6_4]
+
+    - name: "[6.4.2] Configurar retención de logs auditd"
+      ansible.builtin.lineinfile:
+        path: /etc/audit/auditd.conf
+        regexp: "^\\s*max_log_file_action"
+        line:   "max_log_file_action = keep_logs"
+      when: not sanea_modo_prueba | bool
+      tags: [sanea_6_4]
+
+    - name: "[6.4.3] Desplegar reglas de auditoría CIS"
+      ansible.builtin.copy:
+        dest: /etc/audit/rules.d/99-cis-audit.rules
+        owner: root
+        group: root
+        mode: "0640"
+        content: |
+          ## CIS Debian 11 Benchmark — Reglas de auditoría
+          ## Generado por pb_saneamiento_cis_debian11.yml
+
+          # Eliminar reglas anteriores
+          -D
+          # Buffer de eventos
+          -b 8192
+          # Bloquear modificación de reglas en tiempo de ejecución
+          -e 2
+
+          # CIS 6.4.3.1 — Cambios en la fecha/hora del sistema
+          -a always,exit -F arch=b64 -S adjtimex -S settimeofday -k time-change
+          -a always,exit -F arch=b32 -S adjtimex -S settimeofday -S stime -k time-change
+          -a always,exit -F arch=b64 -S clock_settime -k time-change
+          -a always,exit -F arch=b32 -S clock_settime -k time-change
+          -w /etc/localtime -p wa -k time-change
+
+          # CIS 6.4.3.2 — Cambios en información de usuarios/grupos
+          -w /etc/group   -p wa -k identity
+          -w /etc/passwd  -p wa -k identity
+          -w /etc/gshadow -p wa -k identity
+          -w /etc/shadow  -p wa -k identity
+          -w /etc/security/opasswd -p wa -k identity
+
+          # CIS 6.4.3.3 — Cambios en configuración de red
+          -a always,exit -F arch=b64 -S sethostname -S setdomainname -k system-locale
+          -a always,exit -F arch=b32 -S sethostname -S setdomainname -k system-locale
+          -w /etc/issue      -p wa -k system-locale
+          -w /etc/issue.net  -p wa -k system-locale
+          -w /etc/hosts      -p wa -k system-locale
+          -w /etc/networks   -p wa -k system-locale
+          -w /etc/network/   -p wa -k system-locale
+
+          # CIS 6.4.3.4 — Cambios en políticas de AppArmor/MAC
+          -w /etc/apparmor/       -p wa -k MAC-policy
+          -w /etc/apparmor.d/     -p wa -k MAC-policy
+
+          # CIS 6.4.3.5 — Eventos de login/logout
+          -w /var/log/faillog  -p wa -k logins
+          -w /var/log/lastlog  -p wa -k logins
+          -w /var/log/tallylog -p wa -k logins
+
+          # CIS 6.4.3.6 — Inicio/cierre de sesión
+          -w /var/run/utmp -p wa -k session
+          -w /var/log/wtmp -p wa -k logins
+          -w /var/log/btmp -p wa -k logins
+
+          # CIS 6.4.3.7 — Modificaciones de control de acceso discrecional
+          -a always,exit -F arch=b64 -S chmod -S fchmod -S fchmodat -F auid>=1000 -F auid!=4294967295 -k perm_mod
+          -a always,exit -F arch=b32 -S chmod -S fchmod -S fchmodat -F auid>=1000 -F auid!=4294967295 -k perm_mod
+          -a always,exit -F arch=b64 -S chown -S fchown -S fchownat -S lchown -F auid>=1000 -F auid!=4294967295 -k perm_mod
+          -a always,exit -F arch=b32 -S chown -S fchown -S fchownat -S lchown -F auid>=1000 -F auid!=4294967295 -k perm_mod
+          -a always,exit -F arch=b64 -S setxattr -S lsetxattr -S fsetxattr -S removexattr -S lremovexattr -S fremovexattr -F auid>=1000 -F auid!=4294967295 -k perm_mod
+
+          # CIS 6.4.3.8 — Accesos no autorizados
+          -a always,exit -F arch=b64 -S creat -S open -S openat -S truncate -S ftruncate -F exit=-EACCES -F auid>=1000 -F auid!=4294967295 -k access
+          -a always,exit -F arch=b32 -S creat -S open -S openat -S truncate -S ftruncate -F exit=-EACCES -F auid>=1000 -F auid!=4294967295 -k access
+          -a always,exit -F arch=b64 -S creat -S open -S openat -S truncate -S ftruncate -F exit=-EPERM  -F auid>=1000 -F auid!=4294967295 -k access
+
+          # CIS 6.4.3.9 — Modificación de sudoers
+          -w /etc/sudoers    -p wa -k scope
+          -w /etc/sudoers.d/ -p wa -k scope
+
+          # CIS 6.4.3.10 — Acciones sudo
+          -w /var/log/sudo.log -p wa -k actions
+
+          # CIS 6.4.3.11 — Carga/descarga de módulos del kernel
+          -w /sbin/insmod  -p x -k modules
+          -w /sbin/rmmod   -p x -k modules
+          -w /sbin/modprobe -p x -k modules
+          -a always,exit -F arch=b64 -S init_module -S delete_module -k modules
+      when: not sanea_modo_prueba | bool
+      tags: [sanea_6_4]
+
+    - name: "[6.4.3] Recargar reglas auditd"
+      ansible.builtin.command: augenrules --load
+      when: not sanea_modo_prueba | bool
+      changed_when: true
+      failed_when: false
+      tags: [sanea_6_4]
+
+    - name: "[6.4] Leer estado auditd después"
+      ansible.builtin.shell: |
+        dpkg -s auditd 2>/dev/null | grep -q "Status: install ok" \
+          && systemctl is-active auditd 2>/dev/null | grep -q active \
+          && echo "active" || echo "inactive"
+      register: _auditd_after
+      changed_when: false
+      tags: [sanea_6_4]
+
+    - name: "[6.4] Registrar resultado Auditd"
+      ansible.builtin.set_fact:
+        sanea_resultados: >-
+          {{
+            sanea_resultados | combine({
+              '6.4_auditd': {
+                "control":       "CIS 6.4 — Auditd",
+                "estado_antes":  ("non_compliant" if _auditd_before.stdout | trim == 'not_installed' else "compliant"),
+                "estado_despues":("compliant" if _auditd_after.stdout | trim == 'active' else "non_compliant"),
+                "accion": (
+                  "ya_cumplia" if _auditd_before.stdout | trim != 'not_installed' else
+                  "remediado"  if _auditd_after.stdout  | trim == 'active' else
+                  "fallido"
+                )
+              }
+            })
+          }}
+      tags: [sanea_6_4]
+
+    # ════════════════════════════════════════════════════════════════════════
+    #  SECCIÓN 7.1 — Permisos de archivos críticos del sistema
+    # ════════════════════════════════════════════════════════════════════════
+
+    - name: "[7.1] Leer permisos actuales de archivos del sistema"
+      ansible.builtin.stat:
+        path: "{{ item.path }}"
+      register: _sysfiles_before
+      loop: "{{ cis_system_files }}"
+      tags: [sanea_7_1]
+
+    - name: "[7.1] Corregir propietario, grupo y modo de archivos del sistema"
+      ansible.builtin.file:
+        path:  "{{ item.item.path }}"
+        owner: "{{ item.item.owner }}"
+        group: "{{ item.item.group }}"
+        mode:  "{{ item.item.mode }}"
+      loop: "{{ _sysfiles_before.results }}"
+      when:
+        - not sanea_modo_prueba | bool
+        - item.stat.exists
+        - item.stat.pw_name != item.item.owner or
+          item.stat.gr_name != item.item.group or
+          item.stat.mode    != item.item.mode
+      loop_control:
+        label: "{{ item.item.path }}"
+      tags: [sanea_7_1]
+
+    - name: "[7.1] Leer permisos de archivos después"
+      ansible.builtin.stat:
+        path: "{{ item.path }}"
+      register: _sysfiles_after
+      loop: "{{ cis_system_files }}"
+      tags: [sanea_7_1]
+
+    - name: "[7.1] Registrar resultado permisos de archivos"
+      ansible.builtin.set_fact:
+        sanea_resultados: >-
+          {{
+            sanea_resultados | combine({
+              '7.1_sysfile_' + (item.0.item.path | replace('/','_')): {
+                "control":        "CIS 7.1 — Permisos: " + item.0.item.path,
+                "estado_antes":   ("compliant" if (item.0.stat.exists and item.0.stat.pw_name == item.0.item.owner and item.0.stat.gr_name == item.0.item.group) else "non_compliant"),
+                "estado_despues": ("compliant" if (item.1.stat.exists and item.1.stat.pw_name == item.0.item.owner and item.1.stat.gr_name == item.0.item.group) else "non_compliant"),
+                "accion": (
+                  "ya_cumplia" if (item.0.stat.exists and item.0.stat.pw_name == item.0.item.owner and item.0.stat.gr_name == item.0.item.group) else
+                  "remediado"  if (item.1.stat.exists and item.1.stat.pw_name == item.0.item.owner and item.1.stat.gr_name == item.0.item.group) else
+                  "no_aplicable" if not item.0.stat.exists else
+                  "fallido"
+                )
+              }
+            })
+          }}
+      loop: "{{ _sysfiles_before.results | zip(_sysfiles_after.results) | list }}"
+      loop_control:
+        label: "{{ item.0.item.path }}"
+      tags: [sanea_7_1]
+
+    # ════════════════════════════════════════════════════════════════════════
+    #  CONTROLES NO AUTOMATIZABLES — Solo documentación
+    # ════════════════════════════════════════════════════════════════════════
+
+    - name: "[MANUAL] Registrar controles que requieren intervención manual"
+      ansible.builtin.set_fact:
+        sanea_resultados: >-
+          {{
+            sanea_resultados | combine({
+              '1.1.2_fs_mount_options': {
+                "control":       "CIS 1.1.2 — Opciones de montaje /etc/fstab",
+                "estado_antes":  "no_evaluado",
+                "estado_despues":"no_aplicable",
+                "accion":        "no_automatizable",
+                "detalle":       "Requiere modificar /etc/fstab y reiniciar. Riesgo de inaccesibilidad. Aplicar manualmente tras validar particiones."
+              },
+              '1.4_bootloader_password': {
+                "control":       "CIS 1.4 — Contraseña GRUB",
+                "estado_antes":  "no_evaluado",
+                "estado_despues":"no_aplicable",
+                "accion":        "no_automatizable",
+                "detalle":       "Requiere definir credencial de bootloader. Ejecutar: grub-mkpasswd-pbkdf2 y actualizar /etc/grub.d/40_custom."
+              },
+              '7.2_duplicate_ids': {
+                "control":       "CIS 7.2 — UIDs/GIDs duplicados",
+                "estado_antes":  "no_evaluado",
+                "estado_despues":"no_aplicable",
+                "accion":        "no_automatizable",
+                "detalle":       "La asignación de UIDs/GIDs es una decisión de negocio. Revisar con el administrador del sistema."
+              }
+            })
+          }}
+      tags: [siempre_manual]
+
+    # ════════════════════════════════════════════════════════════════════════
+    #  CÁLCULO GLOBAL DE RESULTADOS
+    # ════════════════════════════════════════════════════════════════════════
+
+    - name: "[RESUMEN] Calcular métricas globales de saneamiento"
+      ansible.builtin.set_fact:
+        sanea_total:          "{{ sanea_resultados | length }}"
+        sanea_remediados:     "{{ sanea_resultados | dict2items | selectattr('value.accion','equalto','remediado')         | list | length }}"
+        sanea_ya_cumplian:    "{{ sanea_resultados | dict2items | selectattr('value.accion','equalto','ya_cumplia')        | list | length }}"
+        sanea_fallidos:       "{{ sanea_resultados | dict2items | selectattr('value.accion','equalto','fallido')           | list | length }}"
+        sanea_no_auto:        "{{ sanea_resultados | dict2items | selectattr('value.accion','equalto','no_automatizable')  | list | length }}"
+      # tags heredados de todas las secciones para que corra en ejecuciones parciales
+      tags:
+        - resumen
+        - sanea_1_1_1
+        - sanea_1_3
+        - sanea_1_5
+        - sanea_2_1
+        - sanea_2_2
+        - sanea_3_2
+        - sanea_3_3
+        - sanea_4
+        - sanea_5_1
+        - sanea_5_2
+        - sanea_5_3
+        - sanea_5_4
+        - sanea_6_1
+        - sanea_6_2
+        - sanea_6_4
+        - sanea_7_1
+
+    - name: "[RESUMEN] Calcular porcentaje de remediación"
+      ansible.builtin.set_fact:
+        sanea_efectividad_pct: >-
+          {{
+            0 if (sanea_total | int == 0)
+            else (((sanea_remediados | int + sanea_ya_cumplian | int) * 100) / (sanea_total | int - sanea_no_auto | int)) | round(2)
+          }}
+      tags:
+        - resumen
+        - sanea_1_1_1
+        - sanea_1_3
+        - sanea_1_5
+        - sanea_2_1
+        - sanea_2_2
+        - sanea_3_2
+        - sanea_3_3
+        - sanea_4
+        - sanea_5_1
+        - sanea_5_2
+        - sanea_5_3
+        - sanea_5_4
+        - sanea_6_1
+        - sanea_6_2
+        - sanea_6_4
+        - sanea_7_1
+
+    # ════════════════════════════════════════════════════════════════════════
+    #  GUARDAR REPORTES JSON
+    # ════════════════════════════════════════════════════════════════════════
+
+    - name: "[REPORTE] Guardar resumen ejecutivo de saneamiento"
+      delegate_to: localhost
+      become: false
+      ansible.builtin.copy:
+        dest: "{{ reportes_dir }}/{{ inventory_hostname }}_sanea_resumen_{{ execution_ts_file }}.json"
+        content: |
+          {
+            "meta": {
+              "playbook":          "pb_saneamiento_cis_debian11.yml",
+              "benchmark":         "CIS Debian Linux 11 Benchmark v2.0.0",
+              "execution_user":    "{{ execution_user }}",
+              "execution_ts_iso":  "{{ execution_ts_iso }}",
+              "nodes_in_run":      "{{ execution_nodes }}",
+              "modo_prueba":        {{ sanea_modo_prueba | bool | lower }}
+            },
+            "host": {
+              "inventory_name": "{{ inventory_hostname }}",
+              "hostname":       "{{ ansible_hostname }}",
+              "os":             "{{ ansible_distribution }} {{ ansible_distribution_version }}",
+              "kernel":         "{{ ansible_kernel }}",
+              "ipv4":           "{{ ansible_default_ipv4.address | default('N/A') }}"
+            },
+            "sanea_summary": {
+              "total_controles":       {{ sanea_total }},
+              "remediados":            {{ sanea_remediados }},
+              "ya_cumplian":           {{ sanea_ya_cumplian }},
+              "fallidos":              {{ sanea_fallidos }},
+              "no_automatizables":     {{ sanea_no_auto }},
+              "efectividad_pct":       {{ sanea_efectividad_pct }},
+              "status":                "{{ 'PASS' if sanea_efectividad_pct | float >= 80 else ('WARN' if sanea_efectividad_pct | float >= 50 else 'FAIL') }}"
+            }
+          }
+      tags:
+        - reporte
+        - sanea_1_1_1
+        - sanea_1_3
+        - sanea_1_5
+        - sanea_2_1
+        - sanea_2_2
+        - sanea_3_2
+        - sanea_3_3
+        - sanea_4
+        - sanea_5_1
+        - sanea_5_2
+        - sanea_5_3
+        - sanea_5_4
+        - sanea_6_1
+        - sanea_6_2
+        - sanea_6_4
+        - sanea_7_1
+
+    - name: "[REPORTE] Guardar detalle completo de saneamiento"
+      delegate_to: localhost
+      become: false
+      ansible.builtin.copy:
+        dest: "{{ reportes_dir }}/{{ inventory_hostname }}_sanea_detalle_{{ execution_ts_file }}.json"
+        content: |
+          {
+            "meta": {
+              "playbook":          "pb_saneamiento_cis_debian11.yml",
+              "benchmark":         "CIS Debian Linux 11 Benchmark v2.0.0",
+              "execution_user":    "{{ execution_user }}",
+              "execution_ts_iso":  "{{ execution_ts_iso }}",
+              "nodes_in_run":      "{{ execution_nodes }}",
+              "modo_prueba":        {{ sanea_modo_prueba | bool | lower }}
+            },
+            "host": {
+              "inventory_name": "{{ inventory_hostname }}",
+              "hostname":       "{{ ansible_hostname }}",
+              "os":             "{{ ansible_distribution }} {{ ansible_distribution_version }}",
+              "kernel":         "{{ ansible_kernel }}",
+              "ipv4":           "{{ ansible_default_ipv4.address | default('N/A') }}"
+            },
+            "controles": {{ sanea_resultados | to_nice_json }}
+          }
+      tags:
+        - reporte
+        - sanea_1_1_1
+        - sanea_1_3
+        - sanea_1_5
+        - sanea_2_1
+        - sanea_2_2
+        - sanea_3_2
+        - sanea_3_3
+        - sanea_4
+        - sanea_5_1
+        - sanea_5_2
+        - sanea_5_3
+        - sanea_5_4
+        - sanea_6_1
+        - sanea_6_2
+        - sanea_6_4
+        - sanea_7_1
+
+    - name: "[REPORTE] Mostrar resumen en consola"
+      ansible.builtin.debug:
+        msg:
+          - "════════════════════════════════════════════════════════"
+          - "  CIS Debian 11 v2.0.0 | Saneamiento de Cumplimiento"
+          - "  Host          : {{ inventory_hostname }}"
+          - "  Operador      : {{ execution_user }}"
+          - "  Ejecutado     : {{ execution_ts_iso }}"
+          - "  Modo prueba   : {{ sanea_modo_prueba }}"
+          - "  ─────────────────────────────────────────────────── "
+          - "  Total ctrl    : {{ sanea_total }}"
+          - "  Remediados    : {{ sanea_remediados }}"
+          - "  Ya cumplían   : {{ sanea_ya_cumplian }}"
+          - "  Fallidos      : {{ sanea_fallidos }}"
+          - "  No auto.      : {{ sanea_no_auto }}"
+          - "  Efectividad   : {{ sanea_efectividad_pct }}%"
+          - "════════════════════════════════════════════════════════"
+      tags:
+        - reporte
+        - sanea_1_1_1
+        - sanea_1_3
+        - sanea_1_5
+        - sanea_2_1
+        - sanea_2_2
+        - sanea_3_2
+        - sanea_3_3
+        - sanea_4
+        - sanea_5_1
+        - sanea_5_2
+        - sanea_5_3
+        - sanea_5_4
+        - sanea_6_1
+        - sanea_6_2
+        - sanea_6_4
+        - sanea_7_1
+
+  # ══════════════════════════════════════════════════════════════════════════
+  #  HANDLERS
+  # ══════════════════════════════════════════════════════════════════════════
+  handlers:
+
+    - name: reload_sshd
+      ansible.builtin.systemd:
+        name: sshd
+        state: reloaded
+      failed_when: false
+
+    - name: update_grub
+      ansible.builtin.command: update-grub
+      changed_when: true
+      failed_when: false
+
+    - name: restart_journald
+      ansible.builtin.systemd:
+        name: systemd-journald
+        state: restarted
+      failed_when: false
+
+  # ══════════════════════════════════════════════════════════════════════════
+  #  POST_TASKS: Log de trazabilidad
+  # ══════════════════════════════════════════════════════════════════════════
+  post_tasks:
+
+    - name: "POST | Preparar resumen por nodo para el log"
+      delegate_to: localhost
+      become: false
+      ansible.builtin.set_fact:
+        _sanea_log_resumen: >-
+          remediados={{ sanea_remediados }}/fallidos={{ sanea_fallidos }}/efectividad={{ sanea_efectividad_pct }}%
+      tags: [always]
+
+    - name: "POST | Escribir entrada en logs/ejecuciones.log"
+      run_once: true
+      delegate_to: localhost
+      become: false
+      ansible.builtin.lineinfile:
+        path: "{{ logs_dir }}/ejecuciones.log"
+        create: true
+        mode: "0640"
+        line: >-
+          {{ execution_ts_iso }}
+          | PLAYBOOK=pb_saneamiento_cis_debian11.yml
+          | OPERADOR={{ execution_user }}
+          | MODO={{ 'PRUEBA' if sanea_modo_prueba | bool else 'REAL' }}
+          | NODOS={{ execution_nodes }}
+          | RESULTADOS={{ ansible_play_hosts | map('extract', hostvars, ['_sanea_log_resumen']) | list | join(' :: ') }}
+          | ARCHIVOS_REPORTE={{ ansible_play_hosts | map('regex_replace', '^(.*)$', 'reportes/\1_sanea_resumen_' + execution_ts_file + '.json') | list | join(', ') }}
+      tags: [always]

@@ -1,0 +1,1452 @@
+---
+###############################################################################
+#  TIC - EPN | Automatización de Cumplimiento basado en Controles CIS
+#  Playbook : Auditoría CIS Debian Linux 11 v2.0.0
+#  Autor    : Diego Alejandro Pomboza Bonilla
+#  Tutor    : Luis Enrique Mafla Gallegos, PhD.
+#
+#  Descripción:
+#    Evalúa el cumplimiento de los Controles CIS Debian 11 Benchmark v2.0.0
+#    sin modificar el sistema (solo lectura). Genera:
+#      - reportes/<host>_cis_resumen_<timestamp>.json  → resumen ejecutivo
+#      - reportes/<host>_cis_detalle_<timestamp>.json  → detalle por sección
+#      - logs/ejecuciones.log                          → log de trazabilidad
+#
+#  Uso:
+#    ansible-playbook pb_auditoria_cis_debian11.yml -i inventario.ini
+#    ansible-playbook pb_auditoria_cis_debian11.yml -i inventario.ini --tags cis_5_1
+#
+#  Requisitos:
+#    - Ansible >= 2.10
+#    - Acceso SSH con become (sudo) a los nodos objetivo
+#    - Usuario de ejecución en el grupo autorizado (ver group_vars/all.yml)
+###############################################################################
+
+- name: "CIS Debian 11 Benchmark v2.0.0 — Auditoría de Cumplimiento"
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    # ── Rutas de salida (relativas al directorio del playbook) ──────────────
+    reportes_dir: "{{ playbook_dir }}/reportes"
+    logs_dir:     "{{ playbook_dir }}/logs"
+
+    # Timestamp único para esta ejecución (se calcula en pre_tasks)
+    # se define aquí como placeholder; el valor real se fija en pre_tasks
+    run_timestamp: "{{ ansible_date_time.iso8601 }}"
+    run_date:      "{{ ansible_date_time.date }}"
+
+    # ── Particiones exigidas por CIS ────────────────────────────────────────
+    cis_partition_points:
+      - /tmp
+      - /dev/shm
+      - /home
+      - /var
+      - /var/tmp
+      - /var/log
+      - /var/log/audit
+
+    # ── Módulos de kernel que deben estar deshabilitados ────────────────────
+    cis_disabled_fs_modules:
+      - cramfs
+      - freevxfs
+      - hfs
+      - hfsplus
+      - jffs2
+      - squashfs
+      - udf
+      - usb-storage
+
+    cis_disabled_net_modules:
+      - dccp
+      - tipc
+      - rds
+      - sctp
+
+    # ── Servicios que NO deben estar activos (sección 2.1) ──────────────────
+    cis_disabled_server_services:
+      - autofs
+      - avahi-daemon
+      - isc-dhcp-server
+      - isc-dhcp-server6
+      - bind9
+      - dnsmasq
+      - vsftpd
+      - slapd
+      - dovecot
+      - nfs-kernel-server
+      - nis
+      - cups
+      - rpcbind
+      - rsync
+      - samba
+      - snmpd
+      - tftpd-hpa
+      - squid
+      - apache2
+      - nginx
+      - xinetd
+      - xserver-xorg-core
+
+    # ── Paquetes de cliente que NO deben estar instalados (sección 2.2) ─────
+    cis_disabled_client_packages:
+      - nis
+      - rsh-client
+      - talk
+      - telnet
+      - ldap-utils
+      - ftp
+
+    # ── Archivos cron y sus permisos esperados (sección 2.4) ────────────────
+    cis_cron_files:
+      - { path: /etc/crontab,      mode: "0600" }
+      - { path: /etc/cron.hourly,  mode: "0700" }
+      - { path: /etc/cron.daily,   mode: "0700" }
+      - { path: /etc/cron.weekly,  mode: "0700" }
+      - { path: /etc/cron.monthly, mode: "0700" }
+      - { path: /etc/cron.d,       mode: "0700" }
+
+    # ── Archivos del sistema y permisos esperados (sección 7.1) ─────────────
+    cis_system_files:
+      - { path: /etc/passwd,   mode: "0644", owner: root, group: root   }
+      - { path: /etc/passwd-,  mode: "0644", owner: root, group: root   }
+      - { path: /etc/group,    mode: "0644", owner: root, group: root   }
+      - { path: /etc/group-,   mode: "0644", owner: root, group: root   }
+      - { path: /etc/shadow,   mode: "0640", owner: root, group: shadow }
+      - { path: /etc/shadow-,  mode: "0640", owner: root, group: shadow }
+      - { path: /etc/gshadow,  mode: "0640", owner: root, group: shadow }
+      - { path: /etc/gshadow-, mode: "0640", owner: root, group: shadow }
+      - { path: /etc/shells,   mode: "0644", owner: root, group: root   }
+
+    # ── Parámetros sysctl de red esperados (sección 3.3) ────────────────────
+    cis_sysctl_params:
+      net.ipv4.ip_forward: 0
+      net.ipv6.conf.all.forwarding: 0
+      net.ipv4.conf.all.send_redirects: 0
+      net.ipv4.conf.default.send_redirects: 0
+      net.ipv4.icmp_ignore_bogus_error_responses: 1
+      net.ipv4.icmp_echo_ignore_broadcasts: 1
+      net.ipv4.conf.all.accept_redirects: 0
+      net.ipv4.conf.default.accept_redirects: 0
+      net.ipv6.conf.all.accept_redirects: 0
+      net.ipv6.conf.default.accept_redirects: 0
+      net.ipv4.conf.all.secure_redirects: 0
+      net.ipv4.conf.default.secure_redirects: 0
+      net.ipv4.conf.all.rp_filter: 1
+      net.ipv4.conf.default.rp_filter: 1
+      net.ipv4.conf.all.accept_source_route: 0
+      net.ipv4.conf.default.accept_source_route: 0
+      net.ipv6.conf.all.accept_source_route: 0
+      net.ipv6.conf.default.accept_source_route: 0
+      net.ipv4.conf.all.log_martians: 1
+      net.ipv4.conf.default.log_martians: 1
+      net.ipv4.tcp_syncookies: 1
+      net.ipv6.conf.all.accept_ra: 0
+      net.ipv6.conf.default.accept_ra: 0
+
+  # ══════════════════════════════════════════════════════════════════════════
+  #  PRE_TASKS: Preparar directorios y capturar metadatos de la ejecución
+  # ══════════════════════════════════════════════════════════════════════════
+  pre_tasks:
+
+    - name: "PRE | Crear directorio de reportes en el controlador"
+      run_once: true
+      delegate_to: localhost
+      become: false
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - "{{ reportes_dir }}"
+        - "{{ logs_dir }}"
+      tags: [always]
+
+    - name: "PRE | Capturar usuario que ejecuta el playbook en el controlador"
+      run_once: true
+      delegate_to: localhost
+      become: false
+      ansible.builtin.command: whoami
+      register: _controller_user
+      changed_when: false
+      tags: [always]
+
+    - name: "PRE | Fijar metadatos de ejecución como facts globales"
+      run_once: true
+      delegate_to: localhost
+      become: false
+      ansible.builtin.set_fact:
+        # Usuario local que lanzó el playbook (en el controlador Ansible)
+        execution_user: "{{ _controller_user.stdout | trim }}"
+        # Timestamp limpio para nombres de archivo (sin caracteres especiales)
+        execution_ts_file: "{{ ansible_date_time.date }}_{{ ansible_date_time.hour }}{{ ansible_date_time.minute }}{{ ansible_date_time.second }}"
+        # Timestamp ISO 8601 para el contenido JSON
+        execution_ts_iso: "{{ ansible_date_time.iso8601 }}"
+        # Lista de nodos objetivo
+        execution_nodes: "{{ ansible_play_hosts | join(', ') }}"
+      tags: [always]
+
+  # ══════════════════════════════════════════════════════════════════════════
+  #  TASKS PRINCIPALES: Auditoría CIS por secciones
+  # ══════════════════════════════════════════════════════════════════════════
+  tasks:
+
+    # ────────────────────────────────────────────────────────────────────────
+    #  SECCIÓN 1.1.1 — Módulos de filesystem deshabilitados
+    # ────────────────────────────────────────────────────────────────────────
+    - name: "[1.1.1] Verificar módulos de filesystem deshabilitados"
+      ansible.builtin.shell: |
+        result="unknown"
+        if modprobe -n -v {{ item }} 2>&1 | grep -q "install /bin/true"; then
+          result="disabled"
+        elif ! lsmod | grep -q "^{{ item | replace('-','_') }} "; then
+          result="not_loaded"
+        else
+          result="loaded"
+        fi
+        echo "$result"
+      register: fs_module_status
+      loop: "{{ cis_disabled_fs_modules }}"
+      changed_when: false
+      tags: [cis_1_1_1]
+
+    - name: "[1.1.1] Consolidar resultados módulos filesystem"
+      ansible.builtin.set_fact:
+        cis_1_1_1_results: >-
+          {{
+            cis_1_1_1_results | default({}) |
+            combine({
+              item.item: {
+                "status":    item.stdout | trim,
+                "compliant": (item.stdout | trim in ['disabled','not_loaded'])
+              }
+            })
+          }}
+      loop: "{{ fs_module_status.results }}"
+      tags: [cis_1_1_1]
+
+    # ────────────────────────────────────────────────────────────────────────
+    #  SECCIÓN 1.1.2 — Particiones y opciones de montaje
+    # ────────────────────────────────────────────────────────────────────────
+    - name: "[1.1.2] Obtener información de montajes"
+      ansible.builtin.command: findmnt -J
+      register: mount_info
+      changed_when: false
+      tags: [cis_1_1_2]
+
+    - name: "[1.1.2] Parsear mounts JSON"
+      ansible.builtin.set_fact:
+        mounts_parsed: "{{ mount_info.stdout | from_json }}"
+      tags: [cis_1_1_2]
+
+    - name: "[1.1.2] Evaluar cada punto de montaje CIS"
+      ansible.builtin.set_fact:
+        cis_1_1_2_results: >-
+          {{
+            cis_1_1_2_results | default({}) |
+            combine({
+              item: (
+                mounts_parsed.filesystems |
+                selectattr('target','equalto', item) |
+                list
+              )
+            })
+          }}
+      loop: "{{ cis_partition_points }}"
+      tags: [cis_1_1_2]
+
+    - name: "[1.1.2] Analizar opciones de montaje"
+      ansible.builtin.set_fact:
+        cis_1_1_2_analysis: >-
+          {{
+            cis_1_1_2_analysis | default({}) |
+            combine({
+              item.key: {
+                "exists":  (item.value | length > 0),
+                "options": (item.value[0].options if (item.value | length > 0) else "not_mounted"),
+                "nodev":   (("nodev"  in item.value[0].options) if (item.value | length > 0) else false),
+                "nosuid":  (("nosuid" in item.value[0].options) if (item.value | length > 0) else false),
+                "noexec":  (("noexec" in item.value[0].options) if (item.value | length > 0) else false)
+              }
+            })
+          }}
+      loop: "{{ cis_1_1_2_results | dict2items }}"
+      tags: [cis_1_1_2]
+
+    - name: "[1.1.2] Calcular cumplimiento por partición"
+      ansible.builtin.set_fact:
+        cis_1_1_2_evaluated: >-
+          {{
+            cis_1_1_2_evaluated | default({}) |
+            combine({
+              item.key: item.value | combine({
+                "compliant": (
+                  item.value.exists and
+                  item.value.nodev  and
+                  item.value.nosuid
+                )
+              })
+            })
+          }}
+      loop: "{{ cis_1_1_2_analysis | dict2items }}"
+      tags: [cis_1_1_2]
+
+    # ────────────────────────────────────────────────────────────────────────
+    #  SECCIÓN 1.3 — AppArmor
+    # ────────────────────────────────────────────────────────────────────────
+    - name: "[1.3.1.1] Verificar que AppArmor está instalado"
+      ansible.builtin.command: dpkg -s apparmor
+      register: apparmor_installed
+      changed_when: false
+      failed_when: false
+      tags: [cis_1_3]
+
+    - name: "[1.3.1.2] Verificar AppArmor habilitado en bootloader"
+      ansible.builtin.shell: |
+        grep -E 'apparmor=1.*security=apparmor|security=apparmor.*apparmor=1' /etc/default/grub 2>/dev/null \
+          && echo "compliant" || echo "non_compliant"
+      register: apparmor_bootloader
+      changed_when: false
+      tags: [cis_1_3]
+
+    - name: "[1.3.1.3] Verificar perfiles AppArmor sin confinar"
+      ansible.builtin.shell: |
+        unconfined=$(aa-status 2>/dev/null | grep "processes are unconfined" | awk '{print $1}')
+        echo "${unconfined:-0}"
+      register: apparmor_unconfined
+      changed_when: false
+      failed_when: false
+      tags: [cis_1_3]
+
+    - name: "[1.3] Consolidar resultados AppArmor"
+      ansible.builtin.set_fact:
+        cis_1_3_results:
+          installed:            "{{ apparmor_installed.rc == 0 }}"
+          bootloader_enabled:   "{{ apparmor_bootloader.stdout | trim == 'compliant' }}"
+          unconfined_processes: "{{ apparmor_unconfined.stdout | trim | int }}"
+          compliant:            "{{ apparmor_installed.rc == 0 and apparmor_bootloader.stdout | trim == 'compliant' }}"
+      tags: [cis_1_3]
+
+    # ────────────────────────────────────────────────────────────────────────
+    #  SECCIÓN 1.4 — Bootloader
+    # ────────────────────────────────────────────────────────────────────────
+    - name: "[1.4.1] Verificar contraseña en bootloader GRUB"
+      ansible.builtin.shell: |
+        grep -E '^set superusers|^password_pbkdf2' /etc/grub.d/* /boot/grub/grub.cfg 2>/dev/null \
+          && echo "compliant" || echo "non_compliant"
+      register: grub_password
+      changed_when: false
+      failed_when: false
+      tags: [cis_1_4]
+
+    - name: "[1.4.2] Verificar permisos de /boot/grub/grub.cfg"
+      ansible.builtin.stat:
+        path: /boot/grub/grub.cfg
+      register: grub_cfg_stat
+      tags: [cis_1_4]
+
+    - name: "[1.4] Consolidar resultados Bootloader"
+      ansible.builtin.set_fact:
+        cis_1_4_results:
+          grub_password_set:        "{{ grub_password.stdout | trim == 'compliant' }}"
+          grub_cfg_permissions_ok:  >-
+            {{
+              grub_cfg_stat.stat.exists and
+              grub_cfg_stat.stat.mode == '0400'
+            }}
+      tags: [cis_1_4]
+
+    # ────────────────────────────────────────────────────────────────────────
+    #  SECCIÓN 1.5 — Process Hardening
+    # ────────────────────────────────────────────────────────────────────────
+    - name: "[1.5.1] Verificar ASLR habilitado"
+      ansible.builtin.command: sysctl kernel.randomize_va_space
+      register: aslr_check
+      changed_when: false
+      tags: [cis_1_5]
+
+    - name: "[1.5.2] Verificar ptrace_scope restringido"
+      ansible.builtin.command: sysctl kernel.yama.ptrace_scope
+      register: ptrace_check
+      changed_when: false
+      failed_when: false
+      tags: [cis_1_5]
+
+    - name: "[1.5.3] Verificar core dumps restringidos"
+      ansible.builtin.shell: |
+        sysctl fs.suid_dumpable | grep -q '= 0' && \
+        grep -E '^\*\s+hard\s+core\s+0' /etc/security/limits.conf /etc/security/limits.d/*.conf 2>/dev/null && \
+        echo "compliant" || echo "non_compliant"
+      register: coredump_check
+      changed_when: false
+      failed_when: false
+      tags: [cis_1_5]
+
+    - name: "[1.5.4] Verificar prelink no instalado"
+      ansible.builtin.command: dpkg -s prelink
+      register: prelink_check
+      changed_when: false
+      failed_when: false
+      tags: [cis_1_5]
+
+    - name: "[1.5.5] Verificar Automatic Error Reporting deshabilitado"
+      ansible.builtin.shell: |
+        systemctl is-enabled apport 2>/dev/null || echo "disabled"
+      register: apport_check
+      changed_when: false
+      failed_when: false
+      tags: [cis_1_5]
+
+    - name: "[1.5] Consolidar resultados Process Hardening"
+      ansible.builtin.set_fact:
+        cis_1_5_results:
+          aslr_enabled:        "{{ '= 2' in aslr_check.stdout }}"
+          ptrace_restricted:   "{{ '= 1' in ptrace_check.stdout or '= 2' in ptrace_check.stdout }}"
+          coredumps_restricted: "{{ coredump_check.stdout | trim == 'compliant' }}"
+          prelink_not_installed: "{{ prelink_check.rc != 0 }}"
+          apport_disabled:     "{{ 'enabled' not in apport_check.stdout }}"
+      tags: [cis_1_5]
+
+    # ────────────────────────────────────────────────────────────────────────
+    #  SECCIÓN 1.6 — Banners de aviso
+    # ────────────────────────────────────────────────────────────────────────
+    - name: "[1.6] Verificar banners de login"
+      ansible.builtin.shell: |
+        grep -E '\\v|\\r|\\m|\\s' {{ item }} 2>/dev/null && echo "non_compliant" || echo "compliant"
+      register: banner_check
+      loop:
+        - /etc/motd
+        - /etc/issue
+        - /etc/issue.net
+      changed_when: false
+      failed_when: false
+      tags: [cis_1_6]
+
+    - name: "[1.6] Consolidar resultados Banners"
+      ansible.builtin.set_fact:
+        cis_1_6_results: >-
+          {{
+            cis_1_6_results | default({}) |
+            combine({
+              item.item: {
+                "no_os_info": (item.stdout | trim == 'compliant'),
+                "compliant":  (item.stdout | trim == 'compliant')
+              }
+            })
+          }}
+      loop: "{{ banner_check.results }}"
+      tags: [cis_1_6]
+
+    # ────────────────────────────────────────────────────────────────────────
+    #  SECCIÓN 2.1 — Servicios de Servidor no usados
+    # ────────────────────────────────────────────────────────────────────────
+    - name: "[2.1] Verificar servicios de servidor innecesarios"
+      ansible.builtin.shell: |
+        if systemctl list-unit-files --type=service 2>/dev/null | grep -q "^{{ item }}.service"; then
+          status=$(systemctl is-active  {{ item }} 2>/dev/null)
+          enabled=$(systemctl is-enabled {{ item }} 2>/dev/null)
+          echo "${status}|${enabled}"
+        elif dpkg -s {{ item }} 2>/dev/null | grep -q "Status: install"; then
+          echo "installed_but_not_service|unknown"
+        else
+          echo "not_installed|not_installed"
+        fi
+      register: server_services_check
+      loop: "{{ cis_disabled_server_services }}"
+      changed_when: false
+      failed_when: false
+      tags: [cis_2_1]
+
+    - name: "[2.1] Consolidar resultados Servicios Servidor"
+      ansible.builtin.set_fact:
+        cis_2_1_results: >-
+          {{
+            cis_2_1_results | default({}) |
+            combine({
+              item.item: {
+                "status":    (item.stdout | trim).split('|')[0],
+                "enabled":   (item.stdout | trim).split('|')[1],
+                "compliant": (
+                  'not_installed' in item.stdout or
+                  ('inactive' in item.stdout and 'disabled' in item.stdout)
+                )
+              }
+            })
+          }}
+      loop: "{{ server_services_check.results }}"
+      tags: [cis_2_1]
+
+    # ────────────────────────────────────────────────────────────────────────
+    #  SECCIÓN 2.2 — Paquetes de cliente no deseados
+    # ────────────────────────────────────────────────────────────────────────
+    - name: "[2.2] Verificar paquetes de cliente no deseados"
+      ansible.builtin.command: dpkg -s {{ item }}
+      register: client_pkg_check
+      loop: "{{ cis_disabled_client_packages }}"
+      changed_when: false
+      failed_when: false
+      tags: [cis_2_2]
+
+    - name: "[2.2] Consolidar resultados Paquetes Cliente"
+      ansible.builtin.set_fact:
+        cis_2_2_results: >-
+          {{
+            cis_2_2_results | default({}) |
+            combine({
+              item.item: {
+                "installed": (item.rc == 0),
+                "compliant": (item.rc != 0)
+              }
+            })
+          }}
+      loop: "{{ client_pkg_check.results }}"
+      tags: [cis_2_2]
+
+    # ────────────────────────────────────────────────────────────────────────
+    #  SECCIÓN 2.3 — Sincronización de Tiempo
+    # ────────────────────────────────────────────────────────────────────────
+    - name: "[2.3.1] Verificar que solo un daemon NTP está activo"
+      ansible.builtin.shell: |
+        active=0
+        for svc in systemd-timesyncd chronyd ntpd; do
+          systemctl is-active $svc &>/dev/null && ((active++))
+        done
+        echo $active
+      register: ntp_active_count
+      changed_when: false
+      failed_when: false
+      tags: [cis_2_3]
+
+    - name: "[2.3.3.2] Verificar chrony corre como _chrony"
+      ansible.builtin.shell: |
+        ps -ef | grep chronyd | grep -v grep | awk '{print $1}' | head -1 || echo "not_running"
+      register: chrony_user
+      changed_when: false
+      failed_when: false
+      tags: [cis_2_3]
+
+    - name: "[2.3] Consolidar resultados NTP"
+      ansible.builtin.set_fact:
+        cis_2_3_results:
+          single_ntp_daemon: "{{ ntp_active_count.stdout | trim | int == 1 }}"
+          chrony_user_ok:    "{{ chrony_user.stdout | trim in ['_chrony','not_running'] }}"
+      tags: [cis_2_3]
+
+    # ────────────────────────────────────────────────────────────────────────
+    #  SECCIÓN 2.4 — Cron / Job Schedulers
+    # ────────────────────────────────────────────────────────────────────────
+    - name: "[2.4.1.1] Verificar que cron está habilitado y activo"
+      ansible.builtin.shell: |
+        systemctl is-enabled cron 2>/dev/null && systemctl is-active cron 2>/dev/null \
+          && echo "compliant" || echo "non_compliant"
+      register: cron_status
+      changed_when: false
+      failed_when: false
+      tags: [cis_2_4]
+
+    - name: "[2.4.1.2-7] Verificar permisos de archivos cron"
+      ansible.builtin.stat:
+        path: "{{ item.path }}"
+      register: cron_perms
+      loop: "{{ cis_cron_files }}"
+      tags: [cis_2_4]
+
+    - name: "[2.4.1.8] Verificar cron.allow/deny"
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      register: cron_allow_stat
+      loop:
+        - /etc/cron.allow
+        - /etc/cron.deny
+      tags: [cis_2_4]
+
+    - name: "[2.4] Consolidar resultados Cron"
+      ansible.builtin.set_fact:
+        cis_2_4_results:
+          cron_enabled_active: "{{ 'compliant' in cron_status.stdout }}"
+          cron_allow_exists:   "{{ cron_allow_stat.results[0].stat.exists }}"
+          cron_deny_absent:    "{{ not cron_allow_stat.results[1].stat.exists }}"
+          cron_file_perms: >-
+            {{
+              cron_perms.results |
+              map(attribute='stat') |
+              selectattr('exists') |
+              selectattr('pw_name','equalto','root') |
+              list | length == (cron_perms.results | selectattr('stat.exists') | list | length)
+            }}
+      tags: [cis_2_4]
+
+    # ────────────────────────────────────────────────────────────────────────
+    #  SECCIÓN 3.1 — Dispositivos de Red
+    # ────────────────────────────────────────────────────────────────────────
+    - name: "[3.1.2] Verificar interfaces wireless deshabilitadas"
+      ansible.builtin.shell: |
+        if command -v nmcli &>/dev/null; then
+          nmcli radio wifi 2>/dev/null | grep -q disabled && echo "compliant" || echo "non_compliant"
+        elif command -v rfkill &>/dev/null; then
+          rfkill list wifi 2>/dev/null | grep -q "Soft blocked: yes" && echo "compliant" || echo "no_wifi"
+        else
+          echo "no_wifi_tools"
+        fi
+      register: wifi_check
+      changed_when: false
+      failed_when: false
+      tags: [cis_3_1]
+
+    - name: "[3.1.3] Verificar bluetooth deshabilitado"
+      ansible.builtin.shell: |
+        systemctl is-active bluetooth 2>/dev/null | grep -q inactive && echo "compliant" || echo "non_compliant"
+      register: bluetooth_check
+      changed_when: false
+      failed_when: false
+      tags: [cis_3_1]
+
+    - name: "[3.1] Consolidar resultados Dispositivos Red"
+      ansible.builtin.set_fact:
+        cis_3_1_results:
+          wifi_disabled:      "{{ 'compliant' in wifi_check.stdout or 'no_wifi' in wifi_check.stdout }}"
+          bluetooth_disabled: "{{ 'compliant' in bluetooth_check.stdout }}"
+      tags: [cis_3_1]
+
+    # ────────────────────────────────────────────────────────────────────────
+    #  SECCIÓN 3.2 — Módulos de Kernel de Red
+    # ────────────────────────────────────────────────────────────────────────
+    - name: "[3.2] Verificar módulos de red deshabilitados"
+      ansible.builtin.shell: |
+        if modprobe -n -v {{ item }} 2>&1 | grep -q "install /bin/true"; then
+          echo "disabled"
+        elif ! lsmod | grep -q "^{{ item | replace('-','_') }} "; then
+          echo "not_loaded"
+        else
+          echo "loaded"
+        fi
+      register: net_module_status
+      loop: "{{ cis_disabled_net_modules }}"
+      changed_when: false
+      tags: [cis_3_2]
+
+    - name: "[3.2] Consolidar resultados módulos de red"
+      ansible.builtin.set_fact:
+        cis_3_2_results: >-
+          {{
+            cis_3_2_results | default({}) |
+            combine({
+              item.item: {
+                "status":    item.stdout | trim,
+                "compliant": (item.stdout | trim in ['disabled','not_loaded'])
+              }
+            })
+          }}
+      loop: "{{ net_module_status.results }}"
+      tags: [cis_3_2]
+
+    # ────────────────────────────────────────────────────────────────────────
+    #  SECCIÓN 3.3 — Parámetros sysctl de Red
+    # ────────────────────────────────────────────────────────────────────────
+    - name: "[3.3] Verificar parámetros sysctl de red"
+      ansible.builtin.shell: |
+        actual=$(sysctl -n {{ item.key }} 2>/dev/null)
+        expected="{{ item.value }}"
+        if [ "$actual" = "$expected" ]; then
+          echo "compliant"
+        else
+          echo "non_compliant:actual=${actual}"
+        fi
+      register: sysctl_check
+      loop: "{{ cis_sysctl_params | dict2items }}"
+      changed_when: false
+      failed_when: false
+      tags: [cis_3_3]
+
+    - name: "[3.3] Consolidar resultados sysctl"
+      ansible.builtin.set_fact:
+        cis_3_3_results: >-
+          {{
+            cis_3_3_results | default({}) |
+            combine({
+              item.item.key: {
+                "expected":  item.item.value | string,
+                "result":    item.stdout | trim,
+                "compliant": (item.stdout | trim == 'compliant')
+              }
+            })
+          }}
+      loop: "{{ sysctl_check.results }}"
+      tags: [cis_3_3]
+
+    # ────────────────────────────────────────────────────────────────────────
+    #  SECCIÓN 4 — Firewall (UFW)
+    # ────────────────────────────────────────────────────────────────────────
+    - name: "[4.1.1] Verificar UFW instalado"
+      ansible.builtin.command: dpkg -s ufw
+      register: ufw_installed
+      changed_when: false
+      failed_when: false
+      tags: [cis_4]
+
+    - name: "[4.1.3] Verificar UFW activo"
+      ansible.builtin.shell: |
+        ufw status 2>/dev/null | grep -q "Status: active" && echo "active" || echo "inactive"
+      register: ufw_status
+      changed_when: false
+      failed_when: false
+      tags: [cis_4]
+
+    - name: "[4.1.7] Verificar política por defecto UFW"
+      ansible.builtin.shell: |
+        ufw status verbose 2>/dev/null | grep "Default:" | grep -q "deny\|reject" \
+          && echo "compliant" || echo "non_compliant"
+      register: ufw_default_policy
+      changed_when: false
+      failed_when: false
+      tags: [cis_4]
+
+    - name: "[4.1.2] Verificar iptables-persistent ausente"
+      ansible.builtin.command: dpkg -s iptables-persistent
+      register: iptables_persistent
+      changed_when: false
+      failed_when: false
+      tags: [cis_4]
+
+    - name: "[4] Consolidar resultados Firewall"
+      ansible.builtin.set_fact:
+        cis_4_results:
+          ufw_installed:             "{{ ufw_installed.rc == 0 }}"
+          ufw_active:                "{{ ufw_status.stdout | trim == 'active' }}"
+          ufw_default_deny:          "{{ ufw_default_policy.stdout | trim == 'compliant' }}"
+          iptables_persistent_absent: "{{ iptables_persistent.rc != 0 }}"
+      tags: [cis_4]
+
+    # ────────────────────────────────────────────────────────────────────────
+    #  SECCIÓN 5.1 — SSH Server
+    # ────────────────────────────────────────────────────────────────────────
+    - name: "[5.1.1] Verificar permisos /etc/ssh/sshd_config"
+      ansible.builtin.stat:
+        path: /etc/ssh/sshd_config
+      register: sshd_config_stat
+      tags: [cis_5_1]
+
+    - name: "[5.1] Recopilar configuración sshd activa"
+      ansible.builtin.shell: |
+        sshd -T 2>/dev/null | grep -i "{{ item }}"
+      register: sshd_params
+      loop:
+        - "^permitemptypaswords"
+        - "^permitrootlogin"
+        - "^permituserenvironment"
+        - "^usepam"
+        - "^ignorerhosts"
+        - "^hostbasedauthentication"
+        - "^gssapiauthentication"
+        - "^disableforwarding"
+        - "^x11forwarding"
+        - "^maxauthtries"
+        - "^maxsessions"
+        - "^clientaliveinterval"
+        - "^clientalivecountmax"
+        - "^loglevel"
+        - "^logingracetime"
+      changed_when: false
+      failed_when: false
+      tags: [cis_5_1]
+
+    - name: "[5.1] Consolidar raw SSH"
+      ansible.builtin.set_fact:
+        cis_5_1_raw: "{{ sshd_params.results | map(attribute='stdout') | list | join('\n') }}"
+        cis_5_1_sshd_config_perms_ok: >-
+          {{
+            sshd_config_stat.stat.exists and
+            sshd_config_stat.stat.mode in ['0600','0400'] and
+            sshd_config_stat.stat.pw_name == 'root'
+          }}
+      tags: [cis_5_1]
+
+    - name: "[5.1] Evaluar parámetros individuales SSH"
+      ansible.builtin.set_fact:
+        cis_5_1_results:
+          sshd_config_perms_ok:        "{{ cis_5_1_sshd_config_perms_ok }}"
+          permit_empty_passwords_no:   "{{ 'permitemptypasswords no' in cis_5_1_raw | lower }}"
+          permit_root_login_no:        "{{ 'permitrootlogin no'       in cis_5_1_raw | lower }}"
+          permit_user_environment_no:  "{{ 'permituserenvironment no' in cis_5_1_raw | lower }}"
+          use_pam_yes:                 "{{ 'usepam yes'               in cis_5_1_raw | lower }}"
+          ignore_rhosts_yes:           "{{ 'ignorerhosts yes'         in cis_5_1_raw | lower }}"
+          hostbased_auth_no:           "{{ 'hostbasedauthentication no' in cis_5_1_raw | lower }}"
+          gssapi_auth_no:              "{{ 'gssapiauthentication no'  in cis_5_1_raw | lower }}"
+      tags: [cis_5_1]
+
+    # ────────────────────────────────────────────────────────────────────────
+    #  SECCIÓN 5.2 — Sudo
+    # ────────────────────────────────────────────────────────────────────────
+    - name: "[5.2.1] Verificar sudo instalado"
+      ansible.builtin.command: dpkg -s sudo
+      register: sudo_installed
+      changed_when: false
+      failed_when: false
+      tags: [cis_5_2]
+
+    - name: "[5.2.2] Verificar sudo usa pty"
+      ansible.builtin.shell: |
+        grep -rE '^\s*Defaults\s+use_pty' /etc/sudoers /etc/sudoers.d/ 2>/dev/null \
+          && echo "compliant" || echo "non_compliant"
+      register: sudo_pty
+      changed_when: false
+      failed_when: false
+      tags: [cis_5_2]
+
+    - name: "[5.2.3] Verificar sudo logfile configurado"
+      ansible.builtin.shell: |
+        grep -rE '^\s*Defaults\s+logfile=' /etc/sudoers /etc/sudoers.d/ 2>/dev/null \
+          && echo "compliant" || echo "non_compliant"
+      register: sudo_logfile
+      changed_when: false
+      failed_when: false
+      tags: [cis_5_2]
+
+    - name: "[5.2.4] Verificar NOPASSWD ausente en sudoers"
+      ansible.builtin.shell: |
+        grep -rE 'NOPASSWD' /etc/sudoers /etc/sudoers.d/ 2>/dev/null | grep -v '^#' \
+          && echo "non_compliant" || echo "compliant"
+      register: sudo_nopasswd
+      changed_when: false
+      failed_when: false
+      tags: [cis_5_2]
+
+    - name: "[5.2.7] Verificar restricción de su a wheel"
+      ansible.builtin.shell: |
+        grep -E '^\s*auth\s+required\s+pam_wheel.so' /etc/pam.d/su 2>/dev/null \
+          && echo "compliant" || echo "non_compliant"
+      register: su_restricted
+      changed_when: false
+      failed_when: false
+      tags: [cis_5_2]
+
+    - name: "[5.2] Consolidar resultados Sudo"
+      ansible.builtin.set_fact:
+        cis_5_2_results:
+          sudo_installed:          "{{ sudo_installed.rc == 0 }}"
+          sudo_uses_pty:           "{{ 'compliant' in sudo_pty.stdout }}"
+          sudo_logfile_configured: "{{ 'compliant' in sudo_logfile.stdout }}"
+          sudo_requires_password:  "{{ sudo_nopasswd.stdout | trim == 'compliant' }}"
+          su_restricted:           "{{ 'compliant' in su_restricted.stdout }}"
+      tags: [cis_5_2]
+
+    # ────────────────────────────────────────────────────────────────────────
+    #  SECCIÓN 5.3 — PAM
+    # ────────────────────────────────────────────────────────────────────────
+    - name: "[5.3.1] Verificar paquetes PAM instalados"
+      ansible.builtin.command: dpkg -s {{ item }}
+      register: pam_pkgs
+      loop:
+        - libpam-modules
+        - libpam-pwquality
+      changed_when: false
+      failed_when: false
+      tags: [cis_5_3]
+
+    - name: "[5.3.3.2.2] Verificar longitud mínima de contraseña"
+      ansible.builtin.shell: |
+        grep -E '^\s*minlen\s*=' /etc/security/pwquality.conf /etc/security/pwquality.conf.d/*.conf 2>/dev/null | \
+        awk -F= '{print $2}' | tr -d ' ' | head -1 || echo "0"
+      register: pw_minlen
+      changed_when: false
+      failed_when: false
+      tags: [cis_5_3]
+
+    - name: "[5.3.3.1.1] Verificar faillock deny"
+      ansible.builtin.shell: |
+        grep -E '^\s*deny\s*=' /etc/security/faillock.conf 2>/dev/null | \
+        awk -F= '{print $2}' | tr -d ' ' | head -1 || echo "0"
+      register: faillock_deny
+      changed_when: false
+      failed_when: false
+      tags: [cis_5_3]
+
+    - name: "[5.3] Consolidar resultados PAM"
+      ansible.builtin.set_fact:
+        cis_5_3_results:
+          libpam_modules_installed:   "{{ pam_pkgs.results[0].rc == 0 }}"
+          libpam_pwquality_installed: "{{ pam_pkgs.results[1].rc == 0 }}"
+          pw_minlen:                  "{{ pw_minlen.stdout | trim | int }}"
+          pw_minlen_ok:               "{{ pw_minlen.stdout | trim | int >= 14 }}"
+          faillock_deny:              "{{ faillock_deny.stdout | trim | int }}"
+          faillock_deny_ok:           "{{ faillock_deny.stdout | trim | int > 0 and faillock_deny.stdout | trim | int <= 5 }}"
+      tags: [cis_5_3]
+
+    # ────────────────────────────────────────────────────────────────────────
+    #  SECCIÓN 5.4 — Cuentas y Entorno de Usuario
+    # ────────────────────────────────────────────────────────────────────────
+    - name: "[5.4.1.1] Verificar PASS_MAX_DAYS"
+      ansible.builtin.shell: |
+        grep -E '^\s*PASS_MAX_DAYS' /etc/login.defs | awk '{print $2}' || echo "99999"
+      register: pass_max_days
+      changed_when: false
+      tags: [cis_5_4]
+
+    - name: "[5.4.1.3] Verificar PASS_WARN_AGE"
+      ansible.builtin.shell: |
+        grep -E '^\s*PASS_WARN_AGE' /etc/login.defs | awk '{print $2}' || echo "0"
+      register: pass_warn_age
+      changed_when: false
+      tags: [cis_5_4]
+
+    - name: "[5.4.2.1] Verificar que root es el único UID 0"
+      ansible.builtin.shell: |
+        awk -F: '$3==0{print $1}' /etc/passwd
+      register: uid0_accounts
+      changed_when: false
+      tags: [cis_5_4]
+
+    - name: "[5.4.2.4] Verificar que root tiene contraseña"
+      ansible.builtin.shell: |
+        passwd -S root 2>/dev/null | awk '{print $2}'
+      register: root_passwd_status
+      changed_when: false
+      tags: [cis_5_4]
+
+    - name: "[5.4.2.5] Verificar integridad del PATH de root"
+      ansible.builtin.shell: |
+        result="compliant"
+        for dir in $(echo $PATH | tr ':' ' '); do
+          [ "$dir" = "." ] && result="non_compliant: PATH contains ." && break
+          if [ -d "$dir" ]; then
+            perms=$(stat -c %a "$dir")
+            [ "$((perms & 2))" -ne 0 ] && result="non_compliant: $dir world-writable" && break
+          fi
+        done
+        echo "$result"
+      register: root_path_check
+      changed_when: false
+      become: false
+      tags: [cis_5_4]
+
+    - name: "[5.4] Consolidar resultados User Accounts"
+      ansible.builtin.set_fact:
+        cis_5_4_results:
+          pass_max_days:      "{{ pass_max_days.stdout | trim | int }}"
+          pass_max_days_ok:   "{{ pass_max_days.stdout | trim | int <= 365 }}"
+          pass_warn_age:      "{{ pass_warn_age.stdout | trim | int }}"
+          pass_warn_age_ok:   "{{ pass_warn_age.stdout | trim | int >= 7 }}"
+          only_root_uid0:     "{{ uid0_accounts.stdout | trim == 'root' }}"
+          root_has_password:  "{{ root_passwd_status.stdout | trim == 'P' }}"
+          root_path_ok:       "{{ 'compliant' == root_path_check.stdout | trim }}"
+      tags: [cis_5_4]
+
+    # ────────────────────────────────────────────────────────────────────────
+    #  SECCIÓN 6.1 — AIDE (Integridad del Sistema)
+    # ────────────────────────────────────────────────────────────────────────
+    - name: "[6.1.1] Verificar AIDE instalado"
+      ansible.builtin.command: dpkg -s aide
+      register: aide_installed
+      changed_when: false
+      failed_when: false
+      tags: [cis_6_1]
+
+    - name: "[6.1.2] Verificar chequeo periódico AIDE"
+      ansible.builtin.shell: |
+        (crontab -l 2>/dev/null; cat /etc/cron* /etc/cron.d/* 2>/dev/null) | grep -q aide \
+          && echo "scheduled" || \
+        systemctl list-timers 2>/dev/null | grep -q aide && echo "scheduled" || echo "not_scheduled"
+      register: aide_cron
+      changed_when: false
+      failed_when: false
+      tags: [cis_6_1]
+
+    - name: "[6.1] Consolidar resultados AIDE"
+      ansible.builtin.set_fact:
+        cis_6_1_results:
+          aide_installed: "{{ aide_installed.rc == 0 }}"
+          aide_scheduled: "{{ aide_cron.stdout | trim == 'scheduled' }}"
+          compliant:      "{{ aide_installed.rc == 0 and aide_cron.stdout | trim == 'scheduled' }}"
+      tags: [cis_6_1]
+
+    # ────────────────────────────────────────────────────────────────────────
+    #  SECCIÓN 6.2 — Journald / Logging
+    # ────────────────────────────────────────────────────────────────────────
+    - name: "[6.2.1.1.1] Verificar journald activo"
+      ansible.builtin.shell: |
+        systemctl is-active systemd-journald 2>/dev/null
+      register: journald_active
+      changed_when: false
+      failed_when: false
+      tags: [cis_6_2]
+
+    - name: "[6.2.1.1.4-6] Verificar configuración journald"
+      ansible.builtin.shell: |
+        grep -E '^\s*{{ item.key }}\s*=' /etc/systemd/journald.conf /etc/systemd/journald.conf.d/*.conf 2>/dev/null | \
+        tail -1 | awk -F= '{print $2}' | tr -d ' ' || echo "not_set"
+      register: journald_config
+      loop:
+        - { key: "ForwardToSyslog", expected: "no"         }
+        - { key: "Storage",         expected: "persistent" }
+        - { key: "Compress",        expected: "yes"        }
+      changed_when: false
+      failed_when: false
+      tags: [cis_6_2]
+
+    - name: "[6.2] Consolidar resultados Journald"
+      ansible.builtin.set_fact:
+        cis_6_2_results:
+          journald_active:      "{{ journald_active.stdout | trim == 'active' }}"
+          forward_to_syslog_no: "{{ journald_config.results[0].stdout | trim | lower == 'no' }}"
+          storage_persistent:   "{{ journald_config.results[1].stdout | trim | lower == 'persistent' }}"
+          compress_yes:         "{{ journald_config.results[2].stdout | trim | lower == 'yes' }}"
+      tags: [cis_6_2]
+
+    # ────────────────────────────────────────────────────────────────────────
+    #  SECCIÓN 6.4 — Auditd
+    # ────────────────────────────────────────────────────────────────────────
+    - name: "[6.4.1.1] Verificar auditd instalado"
+      ansible.builtin.command: dpkg -s auditd
+      register: auditd_installed
+      changed_when: false
+      failed_when: false
+      tags: [cis_6_4]
+
+    - name: "[6.4.1.2] Verificar auditd activo y habilitado"
+      ansible.builtin.shell: |
+        systemctl is-active auditd 2>/dev/null && systemctl is-enabled auditd 2>/dev/null \
+          && echo "ok" || echo "fail"
+      register: auditd_active
+      changed_when: false
+      failed_when: false
+      tags: [cis_6_4]
+
+    - name: "[6.4.1.3] Verificar audit en bootloader"
+      ansible.builtin.shell: |
+        grep -E 'audit=1' /etc/default/grub 2>/dev/null && echo "compliant" || echo "non_compliant"
+      register: audit_bootloader
+      changed_when: false
+      failed_when: false
+      tags: [cis_6_4]
+
+    - name: "[6.4.2] Verificar retención de logs auditd"
+      ansible.builtin.shell: |
+        grep -E '^\s*max_log_file_action\s*=' /etc/audit/auditd.conf 2>/dev/null | \
+        awk -F= '{print $2}' | tr -d ' ' || echo "not_set"
+      register: auditd_max_log_action
+      changed_when: false
+      failed_when: false
+      tags: [cis_6_4]
+
+    - name: "[6.4.3] Verificar reglas de auditoría críticas"
+      ansible.builtin.shell: |
+        auditctl -l 2>/dev/null || cat /etc/audit/rules.d/*.rules /etc/audit/audit.rules 2>/dev/null || echo ""
+      register: audit_rules
+      changed_when: false
+      failed_when: false
+      tags: [cis_6_4]
+
+    - name: "[6.4.4] Verificar permisos de log de auditd"
+      ansible.builtin.shell: |
+        log_file=$(grep -E '^\s*log_file\s*=' /etc/audit/auditd.conf 2>/dev/null | awk -F= '{print $2}' | tr -d ' ')
+        log_file=${log_file:-/var/log/audit/audit.log}
+        stat -c "%a %U %G" "$log_file" 2>/dev/null || echo "not_found"
+      register: audit_log_perms
+      changed_when: false
+      failed_when: false
+      tags: [cis_6_4]
+
+    - name: "[6.4] Consolidar resultados Auditd"
+      ansible.builtin.set_fact:
+        cis_6_4_results:
+          auditd_installed:           "{{ auditd_installed.rc == 0 }}"
+          auditd_active:              "{{ 'ok' in auditd_active.stdout }}"
+          audit_in_bootloader:        "{{ 'compliant' in audit_bootloader.stdout }}"
+          max_log_action_keep_logs:   "{{ auditd_max_log_action.stdout | trim | lower in ['keep_logs','rotate'] }}"
+          rules_present:              "{{ audit_rules.stdout | length > 50 }}"
+          sudoers_audited:            "{{ '/etc/sudoers' in audit_rules.stdout }}"
+          privileged_cmds_audited:    "{{ '-a always,exit' in audit_rules.stdout }}"
+          audit_log_perms:            "{{ audit_log_perms.stdout | trim }}"
+          audit_log_perms_ok: >-
+            {{
+              audit_log_perms.stdout | trim != 'not_found' and
+              (audit_log_perms.stdout | trim).split(' ')[0] | int <= 640
+            }}
+      tags: [cis_6_4]
+
+    # ────────────────────────────────────────────────────────────────────────
+    #  SECCIÓN 7.1 — Permisos de Archivos del Sistema
+    # ────────────────────────────────────────────────────────────────────────
+    - name: "[7.1] Verificar permisos de archivos críticos del sistema"
+      ansible.builtin.stat:
+        path: "{{ item.path }}"
+      register: sys_file_stats
+      loop: "{{ cis_system_files }}"
+      tags: [cis_7_1]
+
+    - name: "[7.1.11] Verificar archivos world-writable"
+      ansible.builtin.shell: |
+        find / -xdev -type f -perm -0002 2>/dev/null | wc -l
+      register: world_writable_files
+      changed_when: false
+      tags: [cis_7_1]
+
+    - name: "[7.1.12] Verificar archivos sin propietario"
+      ansible.builtin.shell: |
+        find / -xdev \( -nouser -o -nogroup \) 2>/dev/null | wc -l
+      register: unowned_files
+      changed_when: false
+      tags: [cis_7_1]
+
+    - name: "[7.1] Consolidar resultados Permisos Archivos Sistema"
+      ansible.builtin.set_fact:
+        cis_7_1_file_results: >-
+          {{
+            cis_7_1_file_results | default({}) |
+            combine({
+              item.item.path: {
+                "exists": item.stat.exists,
+                "mode":   item.stat.mode   | default('unknown'),
+                "owner":  item.stat.pw_name | default('unknown'),
+                "group":  item.stat.gr_name | default('unknown'),
+                "compliant": (
+                  item.stat.exists and
+                  item.stat.pw_name == item.item.owner and
+                  item.stat.gr_name == item.item.group
+                )
+              }
+            })
+          }}
+      loop: "{{ sys_file_stats.results }}"
+      tags: [cis_7_1]
+
+    - name: "[7.1] Consolidar métricas globales archivos"
+      ansible.builtin.set_fact:
+        cis_7_1_results:
+          file_permissions:      "{{ cis_7_1_file_results }}"
+          world_writable_count:  "{{ world_writable_files.stdout | trim | int }}"
+          world_writable_ok:     "{{ world_writable_files.stdout | trim | int == 0 }}"
+          unowned_files_count:   "{{ unowned_files.stdout | trim | int }}"
+          unowned_files_ok:      "{{ unowned_files.stdout | trim | int == 0 }}"
+      tags: [cis_7_1]
+
+    # ────────────────────────────────────────────────────────────────────────
+    #  SECCIÓN 7.2 — Usuarios y Grupos Locales
+    # ────────────────────────────────────────────────────────────────────────
+    - name: "[7.2.1] Verificar shadow passwords en /etc/passwd"
+      ansible.builtin.shell: |
+        awk -F: '($2 != "x") {print $1}' /etc/passwd | wc -l
+      register: non_shadow_users
+      changed_when: false
+      tags: [cis_7_2]
+
+    - name: "[7.2.2] Verificar campos de contraseña en /etc/shadow no vacíos"
+      ansible.builtin.shell: |
+        awk -F: '($2 == "") {print $1}' /etc/shadow | wc -l
+      register: empty_shadow_passwords
+      changed_when: false
+      tags: [cis_7_2]
+
+    - name: "[7.2.5] Verificar UIDs duplicados"
+      ansible.builtin.shell: |
+        awk -F: '{print $3}' /etc/passwd | sort | uniq -d | wc -l
+      register: dup_uids
+      changed_when: false
+      tags: [cis_7_2]
+
+    - name: "[7.2.6] Verificar GIDs duplicados"
+      ansible.builtin.shell: |
+        awk -F: '{print $3}' /etc/group | sort | uniq -d | wc -l
+      register: dup_gids
+      changed_when: false
+      tags: [cis_7_2]
+
+    - name: "[7.2.7] Verificar nombres de usuario duplicados"
+      ansible.builtin.shell: |
+        awk -F: '{print $1}' /etc/passwd | sort | uniq -d | wc -l
+      register: dup_usernames
+      changed_when: false
+      tags: [cis_7_2]
+
+    - name: "[7.2.8] Verificar nombres de grupo duplicados"
+      ansible.builtin.shell: |
+        awk -F: '{print $1}' /etc/group | sort | uniq -d | wc -l
+      register: dup_groupnames
+      changed_when: false
+      tags: [cis_7_2]
+
+    - name: "[7.2.4] Verificar que shadow group está vacío"
+      ansible.builtin.shell: |
+        grep "^shadow:" /etc/group | awk -F: '{print $4}' | tr -d ' '
+      register: shadow_group_members
+      changed_when: false
+      tags: [cis_7_2]
+
+    - name: "[7.2] Consolidar resultados Usuarios y Grupos Locales"
+      ansible.builtin.set_fact:
+        cis_7_2_results:
+          all_users_shadow:       "{{ non_shadow_users.stdout      | trim | int == 0 }}"
+          no_empty_passwords:     "{{ empty_shadow_passwords.stdout | trim | int == 0 }}"
+          no_duplicate_uids:      "{{ dup_uids.stdout              | trim | int == 0 }}"
+          no_duplicate_gids:      "{{ dup_gids.stdout              | trim | int == 0 }}"
+          no_duplicate_usernames: "{{ dup_usernames.stdout         | trim | int == 0 }}"
+          no_duplicate_groupnames: "{{ dup_groupnames.stdout        | trim | int == 0 }}"
+          shadow_group_empty:     "{{ shadow_group_members.stdout  | trim == '' }}"
+      tags: [cis_7_2]
+
+    # ══════════════════════════════════════════════════════════════════════════
+    #  CÁLCULO GLOBAL DE CUMPLIMIENTO
+    # ══════════════════════════════════════════════════════════════════════════
+    - name: "[RESUMEN] Calcular cumplimiento por sección"
+      ansible.builtin.set_fact:
+        compliance_by_section:
+          "1.1.1_kernel_modules_fs":
+            label:     "Módulos de filesystem deshabilitados"
+            benchmark: "CIS 1.1.1"
+            compliant: "{{ cis_1_1_1_results | dict2items | selectattr('value.compliant','equalto',true)  | list | length }}"
+            total:     "{{ cis_1_1_1_results | length }}"
+          "1.1.2_filesystem_partitions":
+            label:     "Particiones y opciones de montaje"
+            benchmark: "CIS 1.1.2"
+            compliant: "{{ cis_1_1_2_evaluated | dict2items | selectattr('value.compliant','equalto',true) | list | length }}"
+            total:     "{{ cis_1_1_2_evaluated | length }}"
+          "1.3_apparmor":
+            label:     "AppArmor"
+            benchmark: "CIS 1.3"
+            compliant: "{{ 1 if cis_1_3_results.compliant else 0 }}"
+            total:     1
+          "1.4_bootloader":
+            label:     "Bootloader (GRUB)"
+            benchmark: "CIS 1.4"
+            compliant: "{{ (cis_1_4_results.grub_password_set | int) + (cis_1_4_results.grub_cfg_permissions_ok | int) }}"
+            total:     2
+          "1.5_process_hardening":
+            label:     "Process Hardening"
+            benchmark: "CIS 1.5"
+            compliant: "{{ [cis_1_5_results.aslr_enabled, cis_1_5_results.ptrace_restricted, cis_1_5_results.coredumps_restricted, cis_1_5_results.prelink_not_installed, cis_1_5_results.apport_disabled] | select('equalto', true) | list | length }}"
+            total:     5
+          "2.1_server_services":
+            label:     "Servicios de servidor innecesarios"
+            benchmark: "CIS 2.1"
+            compliant: "{{ cis_2_1_results | dict2items | selectattr('value.compliant','equalto',true) | list | length }}"
+            total:     "{{ cis_2_1_results | length }}"
+          "2.2_client_packages":
+            label:     "Paquetes de cliente no deseados"
+            benchmark: "CIS 2.2"
+            compliant: "{{ cis_2_2_results | dict2items | selectattr('value.compliant','equalto',true) | list | length }}"
+            total:     "{{ cis_2_2_results | length }}"
+          "3.2_network_kernel_modules":
+            label:     "Módulos de kernel de red deshabilitados"
+            benchmark: "CIS 3.2"
+            compliant: "{{ cis_3_2_results | dict2items | selectattr('value.compliant','equalto',true) | list | length }}"
+            total:     "{{ cis_3_2_results | length }}"
+          "3.3_sysctl_network":
+            label:     "Parámetros sysctl de red"
+            benchmark: "CIS 3.3"
+            compliant: "{{ cis_3_3_results | dict2items | selectattr('value.compliant','equalto',true) | list | length }}"
+            total:     "{{ cis_3_3_results | length }}"
+          "4_firewall":
+            label:     "Firewall (UFW)"
+            benchmark: "CIS 4"
+            compliant: "{{ [cis_4_results.ufw_installed, cis_4_results.ufw_active, cis_4_results.ufw_default_deny, cis_4_results.iptables_persistent_absent] | select('equalto', true) | list | length }}"
+            total:     4
+          "5.1_ssh_server":
+            label:     "Servidor SSH"
+            benchmark: "CIS 5.1"
+            compliant: "{{ [cis_5_1_results.sshd_config_perms_ok, cis_5_1_results.permit_empty_passwords_no, cis_5_1_results.permit_root_login_no, cis_5_1_results.permit_user_environment_no, cis_5_1_results.use_pam_yes, cis_5_1_results.ignore_rhosts_yes, cis_5_1_results.hostbased_auth_no, cis_5_1_results.gssapi_auth_no] | select('equalto', true) | list | length }}"
+            total:     8
+          "5.2_sudo":
+            label:     "Escalada de privilegios (sudo)"
+            benchmark: "CIS 5.2"
+            compliant: "{{ [cis_5_2_results.sudo_installed, cis_5_2_results.sudo_uses_pty, cis_5_2_results.sudo_logfile_configured, cis_5_2_results.sudo_requires_password, cis_5_2_results.su_restricted] | select('equalto', true) | list | length }}"
+            total:     5
+          "5.3_pam":
+            label:     "PAM (políticas de autenticación)"
+            benchmark: "CIS 5.3"
+            compliant: "{{ [cis_5_3_results.libpam_modules_installed, cis_5_3_results.libpam_pwquality_installed, cis_5_3_results.pw_minlen_ok, cis_5_3_results.faillock_deny_ok] | select('equalto', true) | list | length }}"
+            total:     4
+          "5.4_user_accounts":
+            label:     "Cuentas y entorno de usuario"
+            benchmark: "CIS 5.4"
+            compliant: "{{ [cis_5_4_results.pass_max_days_ok, cis_5_4_results.pass_warn_age_ok, cis_5_4_results.only_root_uid0, cis_5_4_results.root_has_password, cis_5_4_results.root_path_ok] | select('equalto', true) | list | length }}"
+            total:     5
+          "6.1_aide":
+            label:     "Integridad del sistema (AIDE)"
+            benchmark: "CIS 6.1"
+            compliant: "{{ 1 if cis_6_1_results.compliant else 0 }}"
+            total:     1
+          "6.2_journald":
+            label:     "Logging (journald)"
+            benchmark: "CIS 6.2"
+            compliant: "{{ [cis_6_2_results.journald_active, cis_6_2_results.forward_to_syslog_no, cis_6_2_results.storage_persistent, cis_6_2_results.compress_yes] | select('equalto', true) | list | length }}"
+            total:     4
+          "6.4_auditd":
+            label:     "Auditoría del sistema (auditd)"
+            benchmark: "CIS 6.4"
+            compliant: "{{ [cis_6_4_results.auditd_installed, cis_6_4_results.auditd_active, cis_6_4_results.audit_in_bootloader, cis_6_4_results.max_log_action_keep_logs, cis_6_4_results.rules_present, cis_6_4_results.sudoers_audited, cis_6_4_results.audit_log_perms_ok] | select('equalto', true) | list | length }}"
+            total:     7
+          "7.1_file_permissions":
+            label:     "Permisos de archivos del sistema"
+            benchmark: "CIS 7.1"
+            compliant: "{{ cis_7_1_file_results | dict2items | selectattr('value.compliant','equalto',true) | list | length + (cis_7_1_results.world_writable_ok | int) + (cis_7_1_results.unowned_files_ok | int) }}"
+            total:     "{{ (cis_7_1_file_results | length) + 2 }}"
+          "7.2_local_users_groups":
+            label:     "Usuarios y grupos locales"
+            benchmark: "CIS 7.2"
+            compliant: "{{ [cis_7_2_results.all_users_shadow, cis_7_2_results.no_empty_passwords, cis_7_2_results.no_duplicate_uids, cis_7_2_results.no_duplicate_gids, cis_7_2_results.no_duplicate_usernames, cis_7_2_results.no_duplicate_groupnames, cis_7_2_results.shadow_group_empty] | select('equalto', true) | list | length }}"
+            total:     7
+      tags: [resumen]
+
+    - name: "[RESUMEN] Calcular totales globales"
+      ansible.builtin.set_fact:
+        global_total:     "{{ compliance_by_section | dict2items | map(attribute='value.total')     | map('int') | sum }}"
+        global_compliant: "{{ compliance_by_section | dict2items | map(attribute='value.compliant') | map('int') | sum }}"
+      tags: [resumen]
+
+    - name: "[RESUMEN] Calcular porcentaje global"
+      ansible.builtin.set_fact:
+        global_compliance_pct: >-
+          {{
+            0 if (global_total | int == 0)
+            else ((global_compliant | int * 100) / (global_total | int)) | round(2)
+          }}
+      tags: [resumen]
+
+    # ══════════════════════════════════════════════════════════════════════════
+    #  GUARDAR REPORTES JSON (en reportes/<host>_cis_<tipo>_<timestamp>.json)
+    # ══════════════════════════════════════════════════════════════════════════
+
+    - name: "[REPORTE] Guardar resumen ejecutivo JSON"
+      delegate_to: localhost
+      become: false
+      ansible.builtin.copy:
+        dest: "{{ reportes_dir }}/{{ inventory_hostname }}_cis_resumen_{{ execution_ts_file }}.json"
+        content: |
+          {
+            "meta": {
+              "playbook":          "pb_auditoria_cis_debian11.yml",
+              "benchmark":         "CIS Debian Linux 11 Benchmark v2.0.0",
+              "execution_user":    "{{ execution_user }}",
+              "execution_ts_iso":  "{{ execution_ts_iso }}",
+              "nodes_in_run":      "{{ execution_nodes }}"
+            },
+            "host": {
+              "inventory_name": "{{ inventory_hostname }}",
+              "hostname":       "{{ ansible_hostname }}",
+              "os":             "{{ ansible_distribution }} {{ ansible_distribution_version }}",
+              "kernel":         "{{ ansible_kernel }}",
+              "arch":           "{{ ansible_architecture }}",
+              "ipv4":           "{{ ansible_default_ipv4.address | default('N/A') }}"
+            },
+            "compliance_summary": {
+              "total_controls":       {{ global_total }},
+              "compliant_controls":   {{ global_compliant }},
+              "noncompliant_controls":{{ (global_total | int) - (global_compliant | int) }},
+              "compliance_pct":       {{ global_compliance_pct }},
+              "status":               "{{ 'PASS' if global_compliance_pct | float >= 80 else ('WARN' if global_compliance_pct | float >= 50 else 'FAIL') }}"
+            },
+            "sections": {{ compliance_by_section | to_nice_json }}
+          }
+      tags: [reporte]
+
+    - name: "[REPORTE] Guardar detalle completo JSON por sección"
+      delegate_to: localhost
+      become: false
+      ansible.builtin.copy:
+        dest: "{{ reportes_dir }}/{{ inventory_hostname }}_cis_detalle_{{ execution_ts_file }}.json"
+        content: |
+          {
+            "meta": {
+              "playbook":         "pb_auditoria_cis_debian11.yml",
+              "benchmark":        "CIS Debian Linux 11 Benchmark v2.0.0",
+              "execution_user":   "{{ execution_user }}",
+              "execution_ts_iso": "{{ execution_ts_iso }}",
+              "nodes_in_run":     "{{ execution_nodes }}"
+            },
+            "host": {
+              "inventory_name": "{{ inventory_hostname }}",
+              "hostname":       "{{ ansible_hostname }}",
+              "os":             "{{ ansible_distribution }} {{ ansible_distribution_version }}",
+              "kernel":         "{{ ansible_kernel }}",
+              "ipv4":           "{{ ansible_default_ipv4.address | default('N/A') }}"
+            },
+            "detail": {
+              "s1_initial_setup": {
+                "1_1_1_disabled_fs_modules":  {{ cis_1_1_1_results    | to_json }},
+                "1_1_2_fs_partitions":        {{ cis_1_1_2_evaluated  | to_json }},
+                "1_3_apparmor":               {{ cis_1_3_results      | to_json }},
+                "1_4_bootloader":             {{ cis_1_4_results      | to_json }},
+                "1_5_process_hardening":      {{ cis_1_5_results      | to_json }},
+                "1_6_banners":                {{ cis_1_6_results      | to_json }}
+              },
+              "s2_services": {
+                "2_1_server_services":        {{ cis_2_1_results      | to_json }},
+                "2_2_client_packages":        {{ cis_2_2_results      | to_json }},
+                "2_3_ntp":                    {{ cis_2_3_results      | to_json }},
+                "2_4_cron":                   {{ cis_2_4_results      | to_json }}
+              },
+              "s3_network": {
+                "3_1_network_devices":        {{ cis_3_1_results      | to_json }},
+                "3_2_net_kernel_modules":     {{ cis_3_2_results      | to_json }},
+                "3_3_sysctl_params":          {{ cis_3_3_results      | to_json }}
+              },
+              "s4_firewall":                  {{ cis_4_results        | to_json }},
+              "s5_access_control": {
+                "5_1_ssh":                    {{ cis_5_1_results      | to_json }},
+                "5_2_sudo":                   {{ cis_5_2_results      | to_json }},
+                "5_3_pam":                    {{ cis_5_3_results      | to_json }},
+                "5_4_user_accounts":          {{ cis_5_4_results      | to_json }}
+              },
+              "s6_logging": {
+                "6_1_aide":                   {{ cis_6_1_results      | to_json }},
+                "6_2_journald":               {{ cis_6_2_results      | to_json }},
+                "6_4_auditd":                 {{ cis_6_4_results      | to_json }}
+              },
+              "s7_file_permissions": {
+                "7_1_system_files":           {{ cis_7_1_results      | to_json }},
+                "7_2_local_users_groups":     {{ cis_7_2_results      | to_json }}
+              }
+            }
+          }
+      tags: [reporte]
+
+    # ──────────────────────────────────────────────────────────────────────────
+    #  Resumen en consola
+    # ──────────────────────────────────────────────────────────────────────────
+    - name: "[REPORTE] Mostrar resumen en consola"
+      ansible.builtin.debug:
+        msg:
+          - "════════════════════════════════════════════════════════"
+          - "  CIS Debian 11 v2.0.0 | Auditoría de Cumplimiento"
+          - "  Host        : {{ inventory_hostname }}"
+          - "  OS          : {{ ansible_distribution }} {{ ansible_distribution_version }}"
+          - "  Ejecutado   : {{ execution_ts_iso }}"
+          - "  Operador    : {{ execution_user }}"
+          - "  Total ctrl  : {{ global_total }}"
+          - "  Cumplidos   : {{ global_compliant }}"
+          - "  Faltantes   : {{ (global_total | int) - (global_compliant | int) }}"
+          - "  Porcentaje  : {{ global_compliance_pct }}%"
+          - "════════════════════════════════════════════════════════"
+      tags: [reporte]
+
+  # ══════════════════════════════════════════════════════════════════════════
+  #  POST_TASKS: Registro de trazabilidad en logs/ejecuciones.log
+  # ══════════════════════════════════════════════════════════════════════════
+  post_tasks:
+
+    # Recolecta los resultados de cada nodo antes de escribir el log
+    - name: "POST | Recolectar pct de cumplimiento de este nodo"
+      delegate_to: localhost
+      become: false
+      ansible.builtin.set_fact:
+        _node_result: "{{ inventory_hostname }}|{{ global_compliance_pct }}%|{{ (global_total | int) - (global_compliant | int) }} no_cumplidos"
+      tags: [always]
+
+    # Una sola entrada en el log, ejecutada una vez por toda la corrida
+    - name: "POST | Escribir entrada en logs/ejecuciones.log"
+      run_once: true
+      delegate_to: localhost
+      become: false
+      ansible.builtin.lineinfile:
+        path: "{{ logs_dir }}/ejecuciones.log"
+        create: yes
+        mode: "0640"
+        line: >-
+          {{ execution_ts_iso }}
+          | PLAYBOOK=pb_auditoria_cis_debian11.yml
+          | OPERADOR={{ execution_user }}
+          | NODOS={{ execution_nodes }}
+          | RESULTADOS={{ ansible_play_hosts | map('extract', hostvars, ['global_compliance_pct']) | list | join(' / ') }}%
+          | ARCHIVOS_REPORTE={{ ansible_play_hosts | map('regex_replace', '^(.*)$', 'reportes/\1_cis_resumen_' + execution_ts_file + '.json') | list | join(', ') }}
+      tags: [always]

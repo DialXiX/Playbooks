@@ -1,0 +1,45 @@
+---
+# ─────────────────────────────────────────────────────────────────────────────
+#  group_vars/all.yml
+#  Variables globales para todos los nodos del inventario
+#  TIC - EPN | Automatización de Cumplimiento basado en Controles CIS
+# ─────────────────────────────────────────────────────────────────────────────
+
+# ── Metadatos del proyecto ───────────────────────────────────────────────────
+proyecto:
+  nombre:    "TIC - Automatización de Cumplimiento CIS"
+  institucion: "Escuela Politécnica Nacional"
+  benchmark: "CIS Debian Linux 11 Benchmark v2.0.0"
+  autor:     "Diego Alejandro Pomboza Bonilla"
+  tutor:     "Luis Enrique Mafla Gallegos, PhD."
+
+# ── Control de acceso: usuarios autorizados a ejecutar playbooks ─────────────
+#
+#  PROPÓSITO DE TRAZABILIDAD:
+#  El playbook captura automáticamente el usuario del sistema operativo del
+#  controlador Ansible mediante `whoami`. Esta lista complementa ese registro
+#  y permite documentar formalmente quién está autorizado.
+#
+#  Para agregar un nuevo operador:
+#    1. Añadir su nombre de usuario Unix aquí
+#    2. Registrar el cambio en el control de versiones (Git)
+#    3. Notificar a la DTIC-EPN
+#
+auditores_autorizados:
+  - dpomboza      # Diego Pomboza — Autor del TIC
+  - lmafla        # Luis Mafla   — Tutor asignado
+  - auditor       # Cuenta de servicio para automatización
+  - ansible
+  - ubuntu
+  # Agregar operadores adicionales según autorización de la DTIC-EPN
+
+# ── Rutas de salida ──────────────────────────────────────────────────────────
+# Estas variables se pueden sobreescribir en tiempo de ejecución con -e
+reportes_dir: "{{ playbook_dir }}/reportes"
+logs_dir:     "{{ playbook_dir }}/logs"
+
+# ── Umbrales de cumplimiento ─────────────────────────────────────────────────
+# Se usan para el campo "status" en el JSON de resumen
+cumplimiento_umbral_pass: 80    # >= 80% → PASS
+cumplimiento_umbral_warn: 50    # >= 50% y < 80% → WARN
+                                # <  50% → FAIL
